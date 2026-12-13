@@ -24,6 +24,7 @@ use crate::config::{AppConfig, SeleneApiConfig};
 const READ_MS: u64 = 650;
 const WRITE_MS: u64 = 1_250;
 const MAX_LINE: u64 = 512 * 1024;
+const HA_EXECUTOR_COMMAND: &str = r#""$HOME/Projects/mars/omarchy/scripts/ha-executor" stream"#;
 
 pub(in crate::bridge) type Job<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -270,26 +271,7 @@ for line in sys.stdin:
         if self.cfg.ha_ssh_host.is_empty() {
             return None;
         }
-        let mut command = Command::new("ssh");
-        command.args([
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ConnectTimeout=2",
-            "-o",
-            "ClearAllForwardings=yes",
-            "-o",
-            "ServerAliveInterval=5",
-            "-o",
-            "ServerAliveCountMax=2",
-            "--",
-            &self.cfg.ha_ssh_host,
-            "\"$HOME/Projects/dotomarchy/scripts/ha-executor\" stream",
-        ]);
-        Worker::spawn(command).ok()
+        Worker::spawn(ha_ssh_command(&self.cfg.ha_ssh_host)).ok()
     }
 
     async fn warm_ha(&self) {
@@ -452,6 +434,29 @@ for line in sys.stdin:
         )
         .await
     }
+}
+
+fn ha_ssh_command(host: &str) -> Command {
+    let mut command = Command::new("ssh");
+    command.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=2",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=2",
+        "--",
+        host,
+        HA_EXECUTOR_COMMAND,
+    ]);
+    command
 }
 
 async fn supervise_asr(weak: Weak<SeleneApiRuntime>) {
@@ -759,6 +764,25 @@ async fn ha_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ha_ssh_uses_only_the_canonical_mars_stream() {
+        let command = ha_ssh_command("executor-test");
+        let command = command.as_std();
+        assert_eq!(command.get_program(), "ssh");
+        let args: Vec<_> = command.get_args().collect();
+        assert!(args.ends_with(&[
+            std::ffi::OsStr::new("--"),
+            std::ffi::OsStr::new("executor-test"),
+            std::ffi::OsStr::new(r#""$HOME/Projects/mars/omarchy/scripts/ha-executor" stream"#),
+        ]));
+        assert_eq!(
+            args.iter()
+                .filter(|arg| arg.to_string_lossy().contains("ha-executor"))
+                .count(),
+            1
+        );
+    }
 
     #[tokio::test]
     async fn bedroom_requests_use_the_v1_executor_contract_without_reissuing() {

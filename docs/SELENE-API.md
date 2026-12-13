@@ -36,8 +36,9 @@ before rebuilding that version. The cache holds 16 kHz mono signed 16-bit PCM an
 loaded at startup. Bump the cache directory version when the clip contract changes.
 
 Use the existing, known-host OpenSSH destination for the approved Zeph
-executor. The bridge keeps a single executor stream and a volume-only stream
-over existing SSH. The volume stream uses the same native Nura state, protected
+executor. The bridge opens `"$HOME/Projects/mars/omarchy/scripts/ha-executor" stream`
+on Zeph and keeps a single executor stream and a volume-only stream over
+existing SSH. The volume stream uses the same native Nura state, protected
 FIFO and acknowledgement as the `dotdot volume` CLI. It requires the existing
 Dot deployment login and non-interactive sudo. There are no additional
 listeners or credentials to provision.
