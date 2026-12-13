@@ -421,7 +421,7 @@ pub(super) async fn result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::selene_api::intent::{Action, Intent, Phrase, Target};
+    use crate::bridge::gaoming::intent::{Action, Intent, Phrase, Target};
     use std::cell::Cell;
 
     fn parse_voice(raw: &str) -> Option<Intent> {

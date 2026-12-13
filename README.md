@@ -30,7 +30,7 @@ the local operator who owns the private `~/.ssh` directory. OpenSSH keeps the
 authenticated connection available for 30 seconds of reuse. If a set times out,
 read the current percentage before retrying.
 
-The optional [Selene API](docs/SELENE-API.md) handles a small set of
+The optional [Gaoming API](docs/GAOMING.md) handles a small set of
 Home Assistant and volume phrases before a Muse call. It is off by default.
 
 See [Dot stability and recovery](docs/DOT-STABILITY.md) for persistent

@@ -52,7 +52,7 @@ Retain the journal for inspection.
    SSH host key for the new label, and update only the private deployment
    destination. Keep the prior Avahi and bridge configs for rollback.
 5. Run the strict satellite preflight, verify bridge reauthentication and keep
-   the existing Selene API arming policy. Use the synthetic harness to check
+   the existing Gaoming API arming policy. Use the synthetic harness to check
    endpointing before changing the live recognizer or silence window.
 
 ## Larger work, in order

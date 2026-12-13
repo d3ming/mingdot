@@ -19,7 +19,7 @@ use super::Turn;
 use super::bedroom::{self, Bedroom, Outcome, Reply};
 use super::intent::{Action, Intent, Phrase, Target, Volume};
 use crate::bridge::volume::{VolumeCommand, native_percent, volume_stream_command};
-use crate::config::{AppConfig, SeleneApiConfig};
+use crate::config::{AppConfig, GaomingConfig};
 
 const READ_MS: u64 = 650;
 const WRITE_MS: u64 = 1_250;
@@ -111,8 +111,8 @@ impl Worker {
     }
 }
 
-pub(in crate::bridge) struct SeleneApiRuntime {
-    cfg: SeleneApiConfig,
+pub(in crate::bridge) struct GaomingRuntime {
+    cfg: GaomingConfig,
     dot_host: String,
     asr: Mutex<Option<Worker>>,
     ha: Mutex<Option<Worker>>,
@@ -122,16 +122,16 @@ pub(in crate::bridge) struct SeleneApiRuntime {
     timings: Option<mpsc::Sender<super::Timing>>,
 }
 
-impl SeleneApiRuntime {
+impl GaomingRuntime {
     pub(in crate::bridge) fn start(config: &AppConfig) -> Option<Arc<dyn Services>> {
-        let cfg = &config.selene_api;
+        let cfg = &config.gaoming;
         if !cfg.enabled {
             return None;
         }
         let clips = match load_clips(&cfg.runtime_dir) {
             Ok(clips) => clips,
             Err(_) => {
-                tracing::warn!("Selene API disabled: confirmation PCM cache unavailable");
+                tracing::warn!("Gaoming API disabled: confirmation PCM cache unavailable");
                 return None;
             }
         };
@@ -145,7 +145,7 @@ impl SeleneApiRuntime {
         Some(runtime)
     }
 
-    fn new(cfg: &SeleneApiConfig, dot_host: &str, clips: HashMap<String, Vec<u8>>) -> Self {
+    fn new(cfg: &GaomingConfig, dot_host: &str, clips: HashMap<String, Vec<u8>>) -> Self {
         Self {
             cfg: cfg.clone(),
             dot_host: dot_host.to_owned(),
@@ -160,7 +160,7 @@ impl SeleneApiRuntime {
 
     #[cfg(test)]
     pub(in crate::bridge) async fn test_asr_and_pcm(
-        cfg: &SeleneApiConfig,
+        cfg: &GaomingConfig,
     ) -> (Self, tempfile::TempDir) {
         const MOCK: &str = r#"
 import json
@@ -324,7 +324,7 @@ for line in sys.stdin:
             && reply["ready"] == true
         {
             *self.asr.lock().await = Some(worker);
-            tracing::info!("Selene API offline ASR warmed");
+            tracing::info!("Gaoming API offline ASR warmed");
         }
     }
 
@@ -459,7 +459,7 @@ fn ha_ssh_command(host: &str) -> Command {
     command
 }
 
-async fn supervise_asr(weak: Weak<SeleneApiRuntime>) {
+async fn supervise_asr(weak: Weak<GaomingRuntime>) {
     while let Some(runtime) = weak.upgrade() {
         runtime.warm_asr().await;
         drop(runtime);
@@ -467,7 +467,7 @@ async fn supervise_asr(weak: Weak<SeleneApiRuntime>) {
     }
 }
 
-async fn supervise_controls(weak: Weak<SeleneApiRuntime>) {
+async fn supervise_controls(weak: Weak<GaomingRuntime>) {
     while let Some(runtime) = weak.upgrade() {
         runtime.warm_ha().await;
         runtime.warm_volume().await;
@@ -476,7 +476,7 @@ async fn supervise_controls(weak: Weak<SeleneApiRuntime>) {
     }
 }
 
-impl Services for SeleneApiRuntime {
+impl Services for GaomingRuntime {
     fn armed(&self) -> bool {
         self.cfg.runtime_dir.join("enabled").is_file()
     }
@@ -820,11 +820,11 @@ for i, (line, want) in enumerate(zip_longest(sys.stdin, expected)):
 "#;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("enabled"), []).unwrap();
-        let config = SeleneApiConfig {
+        let config = GaomingConfig {
             runtime_dir: dir.path().to_owned(),
             ..Default::default()
         };
-        let runtime = SeleneApiRuntime::new(&config, "", HashMap::new());
+        let runtime = GaomingRuntime::new(&config, "", HashMap::new());
         let mut cmd = Command::new("python3");
         cmd.args(["-I", "-u", "-c", MOCK]);
         *runtime.ha.lock().await = Worker::spawn(cmd).ok();
@@ -944,11 +944,11 @@ for i, (line, want) in enumerate(zip_longest(sys.stdin, expected)):
     #[tokio::test]
     async fn removed_arming_file_refuses_write() {
         let dir = tempfile::tempdir().unwrap();
-        let config = SeleneApiConfig {
+        let config = GaomingConfig {
             runtime_dir: dir.path().to_owned(),
             ..Default::default()
         };
-        let runtime = SeleneApiRuntime::new(&config, "unused", HashMap::new());
+        let runtime = GaomingRuntime::new(&config, "unused", HashMap::new());
         let path = dir.path().join("enabled");
         std::fs::write(&path, []).unwrap();
         assert!(runtime.armed());

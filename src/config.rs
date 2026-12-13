@@ -432,8 +432,8 @@ impl Default for DeployConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub bridge: BridgeConfig,
-    #[serde(alias = "fast_path")]
-    pub selene_api: SeleneApiConfig,
+    #[serde(alias = "selene_api", alias = "fast_path")]
+    pub gaoming: GaomingConfig,
     pub pipewire: PipeWireConfig,
     pub backends: BackendsConfig,
     pub satellite: SatelliteConfig,
@@ -444,7 +444,7 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct SeleneApiConfig {
+pub struct GaomingConfig {
     pub enabled: bool,
     /// Private runtime directory containing the arming file and versioned PCM cache.
     pub runtime_dir: PathBuf,
@@ -468,16 +468,16 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let selene = &self.selene_api;
-        if selene.enabled
-            && (!selene.runtime_dir.is_absolute()
-                || !selene.python.is_absolute()
-                || !selene.model_dir.is_absolute()
-                || selene.ha_ssh_host.trim().is_empty()
+        let gaoming = &self.gaoming;
+        if gaoming.enabled
+            && (!gaoming.runtime_dir.is_absolute()
+                || !gaoming.python.is_absolute()
+                || !gaoming.model_dir.is_absolute()
+                || gaoming.ha_ssh_host.trim().is_empty()
                 || self.backends.muse_gadget_call.thread_id.trim().is_empty())
         {
             return Err(ConfigError::Validation(
-                "Selene API requires absolute runtime, Python and model paths, a configured HA SSH host, and a pinned Muse thread when enabled".into(),
+                "Gaoming API requires absolute runtime, Python and model paths, a configured HA SSH host, and a pinned Muse thread when enabled".into(),
             ));
         }
         if self.bridge.port == 0 {
@@ -719,23 +719,28 @@ mod tests {
         assert_eq!(val, "abc-123");
     }
     #[test]
-    fn selene_api_config_defaults_off_and_accepts_one_section_name() {
+    fn gaoming_config_defaults_off_and_accepts_one_section_name() {
         let parse = |raw: &str| toml::from_str::<AppConfig>(raw);
-        assert!(!parse("").unwrap().selene_api.enabled);
+        assert!(!parse("").unwrap().gaoming.enabled);
         for (name, enabled) in [
+            ("gaoming", false),
             ("selene_api", false),
             ("fast_path", false),
+            ("gaoming", true),
             ("selene_api", true),
             ("fast_path", true),
         ] {
             let config = parse(&format!("[{name}]\nenabled = {enabled}\n")).unwrap();
-            assert_eq!(config.selene_api.enabled, enabled);
+            assert_eq!(config.gaoming.enabled, enabled);
             let canonical = toml::to_string(&config).unwrap();
-            assert!(canonical.contains("[selene_api]"));
+            assert!(canonical.contains("[gaoming]"));
             assert!(!canonical.contains("[fast_path]"));
+            assert!(!canonical.contains("[selene_api]"));
         }
         for raw in [
-            "[selene_api]\nenabled = false\n[fast_path]\nenabled = false\n",
+            "[gaoming]\nenabled = false\n[fast_path]\nenabled = false\n",
+            "[fast_path]\nenabled = false\n[gaoming]\nenabled = true\n",
+            "[selene_api]\nenabled = false\n[gaoming]\nenabled = false\n",
             "[fast_path]\nenabled = false\n[selene_api]\nenabled = true\n",
         ] {
             let error = parse(raw).unwrap_err();

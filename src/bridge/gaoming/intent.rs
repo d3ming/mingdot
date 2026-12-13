@@ -1,3 +1,5 @@
+//! Local, deterministic adapter for Gaoming Home vocabulary. The executor enforces grants.
+
 use serde::Serialize;
 
 use super::bedroom::{self, Bedroom, Reply};

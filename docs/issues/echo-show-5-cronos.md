@@ -9,7 +9,7 @@ its boot state requires a separate decision.
 Use the spare 2021 Echo Show 5 as a Selene voice satellite and Home Assistant
 dashboard. It should sound clearer than the current Dot, have a responsive
 touchscreen, recognize an agreed wake phrase, and send allowlisted controls
-through the existing Selene API authority. Target a warm p95 under one second
+through the existing Gaoming API authority. Target a warm p95 under one second
 from end of speech to audible confirmation for matched commands.
 
 ## Device and context
@@ -21,13 +21,9 @@ Its installed firmware build, unlock eligibility and actual peripherals remain
 unverified. [Amazon device specifications](https://digprjsurvey.amazon.co.uk/csad/help/node/GLGF4Y4CJ8WLURVF)
 [LineageOS build manifests](https://github.com/amazon-oss/local_manifests/blob/lineage-18.1/README.md)
 
-The existing second-generation Dot (RS03QR, biscuit) is a separate device. Its
-09:32 boot and later 09:43 boot were verified. The reported 09:38 interruption
-did not show a new boot. The cause of the earlier unexplained reset remains
-unknown. After a power-source swap, the Dot's persistent journal passed a
-controlled reboot, and generated playback showed no digital clipping through
-67%. Its physical speaker distortion at high volume remains unmeasured. Use the
-Dot as a working comparison during the Show investigation. [Dot diagnostics and recovery](../DOT-STABILITY.md)
+A second-generation Dot (RS03QR, biscuit) running Mingdot is the audio and
+reliability comparison. Separate digital clipping and physical speaker
+distortion when comparing the devices. [Dot diagnostics and recovery](../DOT-STABILITY.md)
 
 ## Options
 
@@ -75,10 +71,10 @@ Dot as a working comparison during the Show investigation. [Dot diagnostics and 
   per-device authentication and a revocable caller grant. Dashboard access
   should use a restricted account. The device should hold no general-purpose
   Home Assistant token.
-- Use the existing Selene API and its executor grants for permitted commands.
+- Use the existing Gaoming API and its executor grants for permitted commands.
   Correlate requests and verified replies, confirm results from verified state,
   and keep uncertain writes terminal. Keep the request audit identity distinct
-  from the authentication decision. [Selene API contract](../SELENE-API.md)
+  from the authentication decision. [Gaoming API contract](../GAOMING.md)
 - Keep the physical mute latch authoritative and test that the recognition and
   streaming paths honor it. No continuous upstream mic stream at Idle. Keep
   logs owner-only and free of speech content, credentials, or private device
@@ -104,7 +100,7 @@ Dot as a working comparison during the Show investigation. [Dot diagnostics and 
   confirmation. Treat the under-one-second target as a promotion gate for
   the matched path. Report real Muse fallback separately.
 - Show the dashboard remains usable and executes one explicitly authorized,
-  reversible Selene API action with verified after-state. Confirm refusal of
+  reversible Gaoming API action with verified after-state. Confirm refusal of
   an out-of-scope action, successful revocation and no speech or control
   traffic while muted or Idle.
 - Record Cronos-specific limitations on the tested build. Bench notes report
@@ -114,14 +110,14 @@ Dot as a working comparison during the Show investigation. [Dot diagnostics and 
   checks to reproduce. Camera support is outside the first milestone.
   [Cronos hardware and privacy notes](https://github.com/HuskerMinion/techo5/blob/main/docs/hardware.md)
 
-## Open decisions for Dong
+## Open decisions
 
 - Is the first milestone a reliable local satellite plus a basic dashboard, or
   does it need Muse side-chat fallback on day one?
-- Which restricted dashboard views and Selene API actions should this room
+- Which restricted dashboard views and Gaoming API actions should this room
   receive?
 - Is an isolated validation network acceptable if the selected base cannot
   enforce the desired service restrictions on the normal LAN?
-- After the offline build and recovery evidence is available, does Dong
+- After the offline build and recovery evidence is available, does the device owner
   authorize conversion of this spare unit and accept the documented limits on
   returning to stock?
