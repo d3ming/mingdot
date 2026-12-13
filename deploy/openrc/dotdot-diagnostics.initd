@@ -1,0 +1,12 @@
+#!/sbin/openrc-run
+
+description="Persistent hardware and audio diagnostics for the Echo Dot"
+command="/usr/bin/python3"
+command_args="/var/lib/dotdot/dotdot-diagnostics.py"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+
+depend() {
+    need localmount
+    after bootmisc
+}

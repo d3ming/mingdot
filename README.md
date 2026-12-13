@@ -33,6 +33,9 @@ read the current percentage before retrying.
 The optional [Selene API](docs/SELENE-API.md) handles a small set of
 Home Assistant and volume phrases before a Muse call. It is off by default.
 
+See [Dot stability and recovery](docs/DOT-STABILITY.md) for persistent
+diagnostics and the order for isolating playback or restart problems.
+
 ## Upstream dotdot
 
 [![CI](https://github.com/buddyh/dotdot/actions/workflows/ci.yml/badge.svg)](https://github.com/buddyh/dotdot/actions/workflows/ci.yml)
