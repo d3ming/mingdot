@@ -1,0 +1,794 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex, mpsc};
+use tokio::time::{sleep, timeout};
+
+use super::Turn;
+use super::intent::{Action, Intent, Phrase, Target, Volume};
+use crate::bridge::volume::{VolumeCommand, native_percent, volume_stream_command};
+use crate::config::{AppConfig, FastPathConfig};
+
+const READ_MS: u64 = 650;
+const WRITE_MS: u64 = 1_250;
+const MAX_LINE: u64 = 512 * 1024;
+
+pub(in crate::bridge) type Job<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Deserialize)]
+pub(in crate::bridge) struct AsrReply {
+    pub text: String,
+    pub logprob: Option<f64>,
+    pub no_speech: Option<f64>,
+}
+
+impl AsrReply {
+    pub fn confident(&self) -> bool {
+        self.logprob.is_none_or(|p| p >= -0.65) && self.no_speech.is_none_or(|p| p <= 0.5)
+    }
+}
+
+pub(in crate::bridge) struct Execution {
+    pub phrase: Phrase,
+    pub result: &'static str,
+    pub reply: Duration,
+    pub verified: Duration,
+}
+
+impl Execution {
+    fn new(start: Instant, reply: Duration, phrase: Phrase, result: &'static str) -> Self {
+        Self {
+            phrase,
+            result,
+            reply,
+            verified: start.elapsed(),
+        }
+    }
+}
+
+pub(in crate::bridge) trait Services: Send + Sync {
+    fn armed(&self) -> bool;
+    fn asr_ready(&self) -> bool;
+    fn decode(&self, pcm: Vec<u8>) -> Job<'_, Option<AsrReply>>;
+    fn execute(&self, intent: Intent, turn: Arc<Turn>) -> Job<'_, Execution>;
+    fn confirmation(&self, phrase: Phrase) -> Vec<u8>;
+    fn record(&self, _timing: super::Timing) {}
+}
+
+struct Worker {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Worker {
+    fn spawn(mut command: Command) -> Result<Self> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let input = child.stdin.take().context("worker stdin")?;
+        let output = BufReader::new(child.stdout.take().context("worker stdout")?);
+        Ok(Self {
+            child,
+            input,
+            output,
+        })
+    }
+
+    async fn reply(&mut self) -> Result<Value> {
+        let mut line = Vec::new();
+        (&mut self.output)
+            .take(MAX_LINE)
+            .read_until(b'\n', &mut line)
+            .await?;
+        ensure!(line.last() == Some(&b'\n'), "missing worker response");
+        Ok(serde_json::from_slice(&line)?)
+    }
+
+    async fn exchange(&mut self, request: Value) -> Result<Value> {
+        let mut data = serde_json::to_vec(&request)?;
+        ensure!(data.len() < MAX_LINE as usize, "worker request too large");
+        data.push(b'\n');
+        self.input.write_all(&data).await?;
+        self.input.flush().await?;
+        self.reply().await
+    }
+}
+
+pub(in crate::bridge) struct FastRuntime {
+    cfg: FastPathConfig,
+    dot_host: String,
+    asr: Mutex<Option<Worker>>,
+    ha: Mutex<Option<Worker>>,
+    volume: Mutex<Option<Worker>>,
+    last_write: Mutex<Option<Instant>>,
+    clips: HashMap<String, Vec<u8>>,
+    timings: Option<mpsc::Sender<super::Timing>>,
+}
+
+impl FastRuntime {
+    pub(in crate::bridge) fn start(config: &AppConfig) -> Option<Arc<dyn Services>> {
+        let cfg = &config.fast_path;
+        if !cfg.enabled {
+            return None;
+        }
+        let clips = match load_clips(&cfg.runtime_dir) {
+            Ok(clips) => clips,
+            Err(_) => {
+                tracing::warn!("Fast path disabled: confirmation PCM cache unavailable");
+                return None;
+            }
+        };
+        let mut runtime = Self::new(cfg, &config.deploy.ssh_host, clips);
+        let (tx, rx) = mpsc::channel(32);
+        runtime.timings = Some(tx);
+        tokio::spawn(log_timings(cfg.runtime_dir.clone(), rx));
+        let runtime = Arc::new(runtime);
+        tokio::spawn(supervise_asr(Arc::downgrade(&runtime)));
+        tokio::spawn(supervise_controls(Arc::downgrade(&runtime)));
+        Some(runtime)
+    }
+
+    fn new(cfg: &FastPathConfig, dot_host: &str, clips: HashMap<String, Vec<u8>>) -> Self {
+        Self {
+            cfg: cfg.clone(),
+            dot_host: dot_host.to_owned(),
+            asr: Mutex::new(None),
+            ha: Mutex::new(None),
+            volume: Mutex::new(None),
+            last_write: Mutex::new(None),
+            clips,
+            timings: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::bridge) async fn test_asr_and_pcm(
+        cfg: &FastPathConfig,
+    ) -> (Self, tempfile::TempDir) {
+        const MOCK: &str = r#"
+import json
+import sys
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    if "request" in frame:
+        req = frame["request"]
+        assert req["requested_by"] == "mingdot-bridge"
+        assert req["target"] == "Office Light"
+        assert bool(frame.get("write")) == (req["action"] == "turn_off")
+        response = {"request_id":req["request_id"],"target":req["target"],"status":"done",
+                    "entities":[{"entity_id":"mock.light","status":"done","after":{"state":"off"}}]}
+    else:
+        assert frame in ({"action":"read"}, {"action":"set","value":21})
+        response = {"percent":20}
+    print(json.dumps(response), flush=True)
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let mut test_cfg = cfg.clone();
+        test_cfg.runtime_dir = dir.path().into();
+        std::fs::write(dir.path().join("enabled"), []).unwrap();
+        let runtime = Self::new(&test_cfg, "", load_clips(&cfg.runtime_dir).unwrap());
+        runtime.warm_asr().await;
+        assert!(runtime.asr_ready(), "offline worker did not prewarm");
+        for slot in [&runtime.ha, &runtime.volume] {
+            let mut command = Command::new(&cfg.python);
+            command.args(["-I", "-u", "-c", MOCK]);
+            *slot.lock().await = Some(Worker::spawn(command).unwrap());
+        }
+        (runtime, dir)
+    }
+
+    async fn request_ha(&self, intent: Intent, turn: Option<&Turn>) -> Option<HaResponse> {
+        let Intent::Ha(target, action, brightness) = intent else {
+            return None;
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut req = json!({"request_id":id,"target":target.name(),"action":action,"requested_by":"mingdot-bridge"});
+        if let Some(n) = brightness {
+            req["params"] = json!({"brightness_pct": n});
+        }
+        let mut frame = json!({"request":req});
+        let writing = intent.writes();
+        if writing {
+            frame["write"] = json!(true);
+        }
+        let mut slot = self.ha.try_lock().ok()?;
+        if writing && (!self.armed() || !turn.is_some_and(Turn::may_dispatch)) {
+            return None;
+        }
+        if !writing && slot.is_none() && turn.is_none() {
+            *slot = self.spawn_ha();
+        }
+        let stream = slot.as_mut()?;
+        let budget = Duration::from_millis(if writing { WRITE_MS } else { READ_MS });
+        let response = timeout(budget, stream.exchange(frame)).await;
+        let parsed = response
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|response| serde_json::from_value::<HaResponse>(response).ok())
+            .filter(|response| response.request_id == id && response.target == target.name());
+        if parsed.is_none() {
+            slot.take();
+        }
+        parsed
+    }
+
+    fn spawn_ha(&self) -> Option<Worker> {
+        if self.cfg.ha_ssh_host.is_empty() {
+            return None;
+        }
+        let mut command = Command::new("ssh");
+        command.args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=2",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=2",
+            "--",
+            &self.cfg.ha_ssh_host,
+            "\"$HOME/Projects/dotomarchy/scripts/ha-executor\" stream",
+        ]);
+        Worker::spawn(command).ok()
+    }
+
+    async fn warm_ha(&self) {
+        let Ok(mut slot) = self.ha.try_lock() else {
+            return;
+        };
+        if slot
+            .as_mut()
+            .is_some_and(|w| matches!(w.child.try_wait(), Ok(None)))
+        {
+            return;
+        }
+        slot.take();
+        let Some(mut worker) = self.spawn_ha() else {
+            return;
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let frame = json!({"request":{"request_id":id,"action":"read_state","target":"Office Light","requested_by":"mingdot-bridge"}});
+        if let Ok(Ok(result)) = timeout(Duration::from_secs(3), worker.exchange(frame)).await
+            && result["request_id"] == id
+            && result["status"] == "done"
+        {
+            *slot = Some(worker);
+        }
+    }
+
+    async fn warm_asr(&self) {
+        {
+            let Ok(mut slot) = self.asr.try_lock() else {
+                return;
+            };
+            if slot
+                .as_mut()
+                .is_some_and(|w| matches!(w.child.try_wait(), Ok(None)))
+            {
+                return;
+            }
+            slot.take();
+        }
+        let mut command = Command::new(&self.cfg.python);
+        command
+            .args(["-I", "-u", "-c", include_str!("asr.py")])
+            .arg(&self.cfg.model_dir)
+            .env("HF_HUB_OFFLINE", "1")
+            .env("TRANSFORMERS_OFFLINE", "1");
+        let Ok(mut worker) = Worker::spawn(command) else {
+            return;
+        };
+        if let Ok(Ok(reply)) = timeout(Duration::from_secs(20), worker.reply()).await
+            && reply["ready"] == true
+        {
+            *self.asr.lock().await = Some(worker);
+            tracing::info!("Fast path offline ASR warmed");
+        }
+    }
+
+    async fn warm_volume(&self) {
+        let Ok(mut slot) = self.volume.try_lock() else {
+            return;
+        };
+        if slot
+            .as_mut()
+            .is_some_and(|w| matches!(w.child.try_wait(), Ok(None)))
+        {
+            return;
+        }
+        slot.take();
+        if self.dot_host.is_empty() {
+            return;
+        }
+        if let Ok(mut worker) = Worker::spawn(volume_stream_command(&self.dot_host))
+            && let Ok(Ok(reply)) = timeout(
+                Duration::from_secs(3),
+                worker.exchange(json!({"action":"read"})),
+            )
+            .await
+            && reply["percent"].as_u64().is_some_and(|value| value <= 100)
+        {
+            *slot = Some(worker);
+        }
+    }
+
+    async fn request_volume(&self, command: VolumeCommand, turn: Option<&Turn>) -> Option<u8> {
+        let mut slot = self.volume.try_lock().ok()?;
+        let (message, writing) = match command {
+            VolumeCommand::Read => (json!({"action":"read"}), false),
+            VolumeCommand::Set(value) => (json!({"action":"set", "value":value}), true),
+            VolumeCommand::Step(value) => (json!({"action":"step", "value":value}), true),
+        };
+        if writing && (!self.armed() || !turn.is_some_and(Turn::may_dispatch)) {
+            return None;
+        }
+        if slot.is_none() && turn.is_none() {
+            *slot = Worker::spawn(volume_stream_command(&self.dot_host)).ok();
+        }
+        let worker = slot.as_mut()?;
+        let budget = Duration::from_millis(if writing { WRITE_MS } else { READ_MS });
+        let number = timeout(budget, worker.exchange(message))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|reply| reply["percent"].as_u64())
+            .filter(|value| *value <= 100)
+            .map(|n| n as u8);
+        if number.is_none() {
+            slot.take();
+        }
+        number.filter(|&n| match command {
+            VolumeCommand::Set(requested) => native_percent(requested) == n,
+            _ => native_percent(n) == n,
+        })
+    }
+
+    async fn ha_execution(
+        &self,
+        target: Target,
+        action: Action,
+        brightness: Option<u8>,
+        turn: &Turn,
+        start: Instant,
+    ) -> Execution {
+        let intent = Intent::Ha(target, action, brightness);
+        let response = self.request_ha(intent, Some(turn)).await;
+        let reply_at = start.elapsed();
+        ha_result(
+            target,
+            action,
+            brightness,
+            response,
+            || async {
+                self.request_ha(Intent::Ha(target, Action::ReadState, None), None)
+                    .await
+            },
+            start,
+            reply_at,
+        )
+        .await
+    }
+}
+
+async fn supervise_asr(weak: Weak<FastRuntime>) {
+    while let Some(runtime) = weak.upgrade() {
+        runtime.warm_asr().await;
+        drop(runtime);
+        sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn supervise_controls(weak: Weak<FastRuntime>) {
+    while let Some(runtime) = weak.upgrade() {
+        runtime.warm_ha().await;
+        runtime.warm_volume().await;
+        drop(runtime);
+        sleep(Duration::from_secs(3)).await;
+    }
+}
+
+impl Services for FastRuntime {
+    fn armed(&self) -> bool {
+        self.cfg.runtime_dir.join("enabled").is_file()
+    }
+
+    fn asr_ready(&self) -> bool {
+        self.asr.try_lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    fn decode(&self, pcm: Vec<u8>) -> Job<'_, Option<AsrReply>> {
+        Box::pin(async move {
+            let mut slot = self.asr.try_lock().ok()?;
+            let worker = slot.as_mut()?;
+            let frame = json!({"pcm":base64::engine::general_purpose::STANDARD.encode(pcm)});
+            let parsed = timeout(Duration::from_millis(450), worker.exchange(frame))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|r| serde_json::from_value(r).ok());
+            if parsed.is_none() {
+                slot.take();
+            }
+            parsed
+        })
+    }
+
+    fn execute(&self, intent: Intent, turn: Arc<Turn>) -> Job<'_, Execution> {
+        Box::pin(async move {
+            let start = Instant::now();
+            if !self.armed() || !turn.may_dispatch() {
+                return Execution::new(start, Duration::ZERO, Phrase::Failure, "cancelled");
+            }
+            if intent.writes() {
+                let mut last = self.last_write.lock().await;
+                if last.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+                    return Execution::new(start, Duration::ZERO, Phrase::Failure, "rate_limited");
+                }
+                *last = Some(Instant::now());
+            }
+            match intent {
+                Intent::Ha(target, action, n) => {
+                    self.ha_execution(target, action, n, &turn, start).await
+                }
+                Intent::Volume(action) => {
+                    if !self.armed() || !turn.may_dispatch() {
+                        return Execution::new(start, Duration::ZERO, Phrase::Failure, "cancelled");
+                    }
+                    let command = match action {
+                        Volume::Read => VolumeCommand::Read,
+                        Volume::Set(n) => VolumeCommand::Set(n),
+                        Volume::Step(n) => VolumeCommand::Step(n),
+                    };
+                    let result = self.request_volume(command, Some(&turn)).await;
+                    let replied = start.elapsed();
+                    if let Some(n) = result {
+                        return Execution::new(start, replied, Phrase::Volume(n), "verified");
+                    }
+                    if intent.writes() {
+                        let verify = self.request_volume(VolumeCommand::Read, None).await;
+                        if let (Volume::Set(requested), Some(actual)) = (action, verify)
+                            && actual == native_percent(requested)
+                        {
+                            return Execution::new(
+                                start,
+                                replied,
+                                Phrase::Volume(actual),
+                                "read_verified",
+                            );
+                        }
+                        return Execution::new(start, replied, Phrase::Failure, "uncertain");
+                    }
+                    Execution::new(start, replied, Phrase::Failure, "failed")
+                }
+            }
+        })
+    }
+
+    fn confirmation(&self, phrase: Phrase) -> Vec<u8> {
+        phrase
+            .clips()
+            .iter()
+            .flat_map(|name| self.clips[name].iter().copied())
+            .collect()
+    }
+    fn record(&self, timing: super::Timing) {
+        if let Some(tx) = &self.timings {
+            let _ = tx.try_send(timing);
+        }
+    }
+}
+
+async fn log_timings(directory: PathBuf, mut rx: mpsc::Receiver<super::Timing>) {
+    let path = directory.join("timings.jsonl");
+    let previous = directory.join("timings.previous.jsonl");
+    while let Some(timing) = rx.recv().await {
+        if tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|meta| meta.len() >= 256 * 1024)
+            && tokio::fs::rename(&path, &previous).await.is_err()
+        {
+            continue;
+        }
+        let Ok(mut data) = serde_json::to_vec(&timing) else {
+            continue;
+        };
+        data.push(b'\n');
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        if let Ok(mut file) = options.open(&path).await {
+            let _ = file.write_all(&data).await;
+        }
+    }
+}
+
+fn load_clips(root: &Path) -> Result<HashMap<String, Vec<u8>>> {
+    let root: PathBuf = root.join("pcm-v1");
+    let names = Target::ALL
+        .map(Target::clip)
+        .into_iter()
+        .chain([
+            "on",
+            "off",
+            "mixed",
+            "brightness",
+            "volume",
+            "percent",
+            "failure",
+            "partial",
+        ])
+        .map(str::to_owned)
+        .chain((0..=100).map(|n| n.to_string()));
+    names
+        .map(|name| {
+            let file = root.join(format!("{name}.pcm"));
+            let bytes = std::fs::read(file)?;
+            ensure!(
+                !bytes.is_empty() && bytes.len().is_multiple_of(2) && bytes.len() <= 96_000,
+                "invalid confirmation clip"
+            );
+            Ok((name, bytes))
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct HaResponse {
+    request_id: String,
+    target: String,
+    status: String,
+    #[serde(default)]
+    entities: Vec<HaEntity>,
+}
+
+#[derive(Deserialize)]
+struct HaEntity {
+    entity_id: String,
+    status: String,
+    after: Option<EntityState>,
+}
+
+#[derive(Deserialize)]
+struct EntityState {
+    state: String,
+    brightness_pct: Option<u8>,
+}
+
+fn complete(response: &HaResponse, target: Target) -> bool {
+    response.status == "done"
+        && response.entities.len() == target.count()
+        && (target.count() == 1 || response.entities[0].entity_id != response.entities[1].entity_id)
+        && response.entities.iter().all(|entity| {
+            entity.status == "done"
+                && entity
+                    .after
+                    .as_ref()
+                    .is_some_and(|after| matches!(after.state.as_str(), "on" | "off"))
+        })
+}
+
+fn requested(after: &EntityState, action: Action, n: Option<u8>) -> bool {
+    match action {
+        Action::ReadState => true,
+        Action::TurnOn => after.state == "on",
+        Action::TurnOff => after.state == "off",
+        Action::SetBrightness if n == Some(0) => after.state == "off",
+        Action::SetBrightness => {
+            after.state == "on"
+                && after
+                    .brightness_pct
+                    .zip(n)
+                    .is_some_and(|(a, b)| a.abs_diff(b) <= 1)
+        }
+    }
+}
+
+async fn ha_result(
+    target: Target,
+    action: Action,
+    n: Option<u8>,
+    response: Option<HaResponse>,
+    verify: impl AsyncFnOnce() -> Option<HaResponse>,
+    start: Instant,
+    reply: Duration,
+) -> Execution {
+    let settled = |response: &HaResponse| {
+        complete(response, target)
+            && response
+                .entities
+                .iter()
+                .all(|entity| requested(entity.after.as_ref().unwrap(), action, n))
+    };
+    let write = action != Action::ReadState;
+    let known_partial = target.count() > 1
+        && response.as_ref().is_some_and(|r| {
+            let count = r
+                .entities
+                .iter()
+                .filter(|entity| {
+                    entity.status == "done"
+                        && entity
+                            .after
+                            .as_ref()
+                            .is_some_and(|state| requested(state, action, n))
+                })
+                .count();
+            count > 0 && count < target.count()
+        });
+    let direct = response.filter(settled);
+    let (result, verified) = match direct {
+        Some(response) => ("verified", Some(response)),
+        None if write => (
+            "read_verified",
+            verify().await.filter(|r| complete(r, target)),
+        ),
+        None => return Execution::new(start, reply, Phrase::Failure, "failed"),
+    };
+    if let Some(response) = verified {
+        let mut states = response
+            .entities
+            .iter()
+            .map(|entity| entity.after.as_ref().unwrap());
+        let first = states.next().unwrap();
+        let rest: Vec<_> = states.collect();
+        if write
+            && (!requested(first, action, n)
+                || rest.iter().any(|state| !requested(state, action, n)))
+        {
+            let partial = target.count() > 1
+                && (requested(first, action, n)
+                    || rest.iter().any(|state| requested(state, action, n)));
+            return Execution::new(
+                start,
+                reply,
+                if partial {
+                    Phrase::Partial
+                } else {
+                    Phrase::Failure
+                },
+                if partial { "partial" } else { "uncertain" },
+            );
+        }
+        let spoken = if !rest.iter().all(|state| state.state == first.state) {
+            Phrase::Ha(target, "mixed")
+        } else if action == Action::SetBrightness && first.state == "on" {
+            let Some(pct) = first.brightness_pct else {
+                return Execution::new(start, reply, Phrase::Failure, "uncertain");
+            };
+            if rest.iter().any(|state| state.brightness_pct != Some(pct)) {
+                Phrase::Partial
+            } else {
+                Phrase::Brightness(target, pct)
+            }
+        } else {
+            Phrase::Ha(target, if first.state == "on" { "on" } else { "off" })
+        };
+        return Execution::new(start, reply, spoken, result);
+    }
+    if known_partial {
+        return Execution::new(start, reply, Phrase::Partial, "partial");
+    }
+    Execution::new(start, reply, Phrase::Failure, "uncertain")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(status: &str, rows: [(&str, &str); 2]) -> HaResponse {
+        serde_json::from_value(json!({
+            "request_id":"test","target":"kitchen lights","status":status,
+            "entities":[
+                {"entity_id":"first","status":rows[0].0,"after":{"state":rows[0].1}},
+                {"entity_id":"second","status":rows[1].0,"after":{"state":rows[1].1}},
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn partial_noop_mixed_and_uncertain_have_one_read_and_no_retry() {
+        use std::cell::Cell;
+        for (response, after, expected, label, reads) in [
+            (
+                Some(group("done", [("done", "off"), ("done", "off")])),
+                None,
+                Phrase::Ha(Target::KitchenGroup, "off"),
+                "verified",
+                0,
+            ),
+            (
+                Some(group("unverified", [("done", "off"), ("unverified", "on")])),
+                Some(group("done", [("done", "off"), ("done", "on")])),
+                Phrase::Partial,
+                "partial",
+                1,
+            ),
+            (
+                Some(group("noop", [("noop", "off"), ("noop", "off")])),
+                Some(group("done", [("done", "off"), ("done", "off")])),
+                Phrase::Ha(Target::KitchenGroup, "off"),
+                "read_verified",
+                1,
+            ),
+            (
+                Some(group("done", [("noop", "off"), ("done", "off")])),
+                Some(group("done", [("done", "off"), ("done", "off")])),
+                Phrase::Ha(Target::KitchenGroup, "off"),
+                "read_verified",
+                1,
+            ),
+            (None, None, Phrase::Failure, "uncertain", 1),
+            (
+                Some(group("refused", [("skipped", "on"), ("skipped", "on")])),
+                Some(group("done", [("done", "on"), ("done", "on")])),
+                Phrase::Failure,
+                "uncertain",
+                1,
+            ),
+        ] {
+            let count = Cell::new(0);
+            let result = ha_result(
+                Target::KitchenGroup,
+                Action::TurnOff,
+                None,
+                response,
+                async || {
+                    count.set(count.get() + 1);
+                    after
+                },
+                Instant::now(),
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(
+                (result.phrase, result.result, count.get()),
+                (expected, label, reads)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_arming_file_refuses_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = FastPathConfig {
+            runtime_dir: dir.path().to_owned(),
+            ..Default::default()
+        };
+        let runtime = FastRuntime::new(&config, "unused", HashMap::new());
+        let path = dir.path().join("enabled");
+        std::fs::write(&path, []).unwrap();
+        assert!(runtime.armed());
+        std::fs::remove_file(path).unwrap();
+        let result = runtime
+            .execute(
+                Intent::Ha(Target::Office, Action::TurnOff, None),
+                Arc::new(Turn::default()),
+            )
+            .await;
+        assert_eq!(result.result, "cancelled");
+    }
+}

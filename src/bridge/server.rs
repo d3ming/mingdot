@@ -23,6 +23,13 @@ use crate::protocol::{
     NATIVE_MUSE_SAMPLE_RATE, PROTOCOL_VERSION, SessionState, TriggerAction, compute_pcm16_rms,
 };
 
+use super::fast_path::{FRAME_BYTES, FastRuntime, REPLAY_MAX_BYTES, SPEECH_RMS, Services, Turn};
+
+mod preflight;
+
+#[cfg(test)]
+mod fast_path_tests;
+
 const ACTIVITY_RMS_THRESHOLD: f64 = 150.0;
 const CLIENT_OUTBOUND_CAPACITY: usize = 256;
 const BACKEND_EVENT_CAPACITY: usize = 256;
@@ -46,7 +53,62 @@ pub fn verify_bearer_header(header_value: Option<&str>, expected_token: &str) ->
 struct ActiveClient {
     id: u64,
     accepts_downlink_24k: bool,
+    muted: bool,
     tx: mpsc::Sender<Message>,
+}
+
+impl ActiveClient {
+    fn control(&self, message: ControlMessage) -> Result<()> {
+        self.tx.try_send(Message::Text(message.to_json()?.into()))?;
+        Ok(())
+    }
+}
+
+struct Preflight {
+    client_id: u64,
+    turn: Arc<Turn>,
+    audio: Option<mpsc::Sender<Vec<u8>>>,
+    replay: Vec<u8>,
+    keep_replay: bool,
+}
+
+impl Preflight {
+    fn is(&self, turn: &Turn) -> bool {
+        std::ptr::eq(self.turn.as_ref(), turn) && turn.active()
+    }
+
+    fn accept(&mut self, pcm: Vec<u8>) {
+        if !self.keep_replay {
+            return;
+        }
+        if pcm.len() != FRAME_BYTES || self.replay.len() + pcm.len() > REPLAY_MAX_BYTES {
+            self.turn.incomplete.store(true, Ordering::Release);
+            self.audio.take();
+            return;
+        }
+        if self.turn.endpointed.load(Ordering::Acquire) && compute_pcm16_rms(&pcm) >= SPEECH_RMS {
+            self.turn.speech_resumed.store(true, Ordering::Release);
+        }
+        self.replay.extend_from_slice(&pcm);
+        if let Some(tx) = &self.audio {
+            match tx.try_send(pcm) {
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.turn.capture_gap.store(true, Ordering::Release);
+                    self.audio.take();
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.audio.take();
+                }
+                Ok(()) => {}
+            }
+        }
+    }
+}
+
+enum PreflightOutput {
+    Speaking,
+    Frame(Vec<u8>, u32),
+    Idle,
 }
 
 struct CallTracking {
@@ -55,6 +117,16 @@ struct CallTracking {
     session_state: SessionState,
     call_started_at: Option<Instant>,
     last_activity_at: Instant,
+    preflight: Option<Preflight>,
+}
+
+impl CallTracking {
+    fn clear_preflight(&mut self) {
+        if let Some(pending) = self.preflight.take() {
+            pending.turn.cancelled.store(true, Ordering::Release);
+            self.session_state = SessionState::Idle;
+        }
+    }
 }
 
 struct SharedState {
@@ -66,6 +138,7 @@ struct SharedState {
     tracking: Mutex<CallTracking>,
     active_client: Mutex<Option<ActiveClient>>,
     next_client_id: AtomicU64,
+    fast_path: Option<Arc<dyn Services>>,
 }
 
 impl SharedState {
@@ -130,7 +203,12 @@ impl SharedState {
         tracking.last_activity_at = Instant::now();
     }
 
-    async fn start_call_locked(&self, source_label: &str, keyword: Option<&str>) {
+    async fn start_call_locked(
+        &self,
+        source_label: &str,
+        keyword: Option<&str>,
+        turn: Option<&Turn>,
+    ) -> (&'static str, Option<Instant>) {
         let _guard = self.call_mutex.lock().await;
         let requested_kind = self.config.bridge.resolve_backend_for_keyword(keyword);
         let target_kind = if self.backends.contains_key(&requested_kind) {
@@ -140,29 +218,109 @@ impl SharedState {
         };
         let backend = self.backend_for_kind(target_kind);
 
-        {
+        if let Some(turn) = turn {
+            let active = self.active_client.lock().await;
             let mut tracking = self.tracking.lock().await;
-            if tracking.call_active {
-                debug!(
-                    source = source_label,
-                    keyword = keyword.unwrap_or(""),
-                    "Call already active; ignoring start"
-                );
-                return;
+            let Some(pending) = tracking
+                .preflight
+                .as_ref()
+                .filter(|pending| pending.is(turn))
+            else {
+                return ("cancelled", None);
+            };
+            if !active
+                .as_ref()
+                .is_some_and(|client| client.id == pending.client_id && !client.muted)
+            {
+                return ("cancelled", None);
             }
-            tracking.active_backend = Some(target_kind);
-            tracking.session_state = SessionState::Connecting;
-            tracking.last_activity_at = Instant::now();
+            if turn.incomplete.load(Ordering::Acquire) {
+                if let Some(client) = active.as_ref() {
+                    let _ = client.control(ControlMessage::State {
+                        state: SessionState::Idle,
+                        reason: Some("capture_overflow".into()),
+                    });
+                }
+                tracking.clear_preflight();
+                return ("overflow", Some(Instant::now()));
+            }
+        } else {
+            {
+                let mut tracking = self.tracking.lock().await;
+                if tracking.call_active || tracking.preflight.is_some() {
+                    debug!(
+                        source = source_label,
+                        keyword = keyword.unwrap_or(""),
+                        "Call already active; ignoring start"
+                    );
+                    return ("busy", None);
+                }
+                tracking.active_backend = Some(target_kind);
+                tracking.session_state = SessionState::Connecting;
+                tracking.last_activity_at = Instant::now();
+            }
+            self.send_control_to_active(ControlMessage::State {
+                state: SessionState::Connecting,
+                reason: None,
+            })
+            .await;
         }
-
-        self.send_control_to_active(ControlMessage::State {
-            state: SessionState::Connecting,
-            reason: None,
-        })
-        .await;
 
         match backend.start_call().await {
             Ok(()) => {
+                let replay_at = if let Some(turn) = turn {
+                    let active = self.active_client.lock().await;
+                    let mut tracking = self.tracking.lock().await;
+                    let ready = tracking
+                        .preflight
+                        .as_ref()
+                        .filter(|pending| pending.is(turn))
+                        .filter(|pending| {
+                            active.as_ref().is_some_and(|client| {
+                                client.id == pending.client_id && !client.muted
+                            })
+                        });
+                    if ready.is_none() || turn.incomplete.load(Ordering::Acquire) {
+                        if ready.is_some() {
+                            tracking.clear_preflight();
+                            let _ = active.as_ref().unwrap().control(ControlMessage::State {
+                                state: SessionState::Idle,
+                                reason: Some("capture_overflow".into()),
+                            });
+                        }
+                        drop(tracking);
+                        drop(active);
+                        let _ = backend.stop_call("preflight_cancelled".into()).await;
+                        return ("cancelled", None);
+                    }
+                    let pcm = tracking.preflight.take().unwrap().replay;
+                    let replay_at = Instant::now();
+                    // Reader and replay serialize on tracking; the backend gets the
+                    // prefix as a single queue item ahead of any new live frames.
+                    if !pcm.is_empty() && backend.send_uplink_pcm(pcm).await.is_err() {
+                        tracking.session_state = SessionState::Idle;
+                        let _ = active.as_ref().unwrap().control(ControlMessage::State {
+                            state: SessionState::Idle,
+                            reason: Some("replay_failed".into()),
+                        });
+                        drop(tracking);
+                        drop(active);
+                        let _ = backend.stop_call("replay_failed".into()).await;
+                        return ("replay_failed", Some(replay_at));
+                    }
+                    tracking.call_active = true;
+                    tracking.active_backend = Some(target_kind);
+                    tracking.call_started_at = Some(Instant::now());
+                    tracking.last_activity_at = Instant::now();
+                    tracking.session_state = SessionState::Listening;
+                    let _ = active.as_ref().unwrap().control(ControlMessage::State {
+                        state: SessionState::Listening,
+                        reason: None,
+                    });
+                    return ("replayed", Some(replay_at));
+                } else {
+                    None
+                };
                 let mut tracking = self.tracking.lock().await;
                 tracking.call_active = true;
                 tracking.active_backend = Some(target_kind);
@@ -177,6 +335,7 @@ impl SharedState {
                     backend = backend.name(),
                     "Voice call started"
                 );
+                ("started", replay_at)
             }
             Err(err) => {
                 warn!(
@@ -191,6 +350,10 @@ impl SharedState {
                     BackendError::Unavailable(_) => "backend_unavailable",
                     BackendError::Runtime(_) => "backend_error",
                 };
+                if let Some(turn) = turn {
+                    self.preflight_output(turn, PreflightOutput::Idle).await;
+                    return ("admission_failed", Some(Instant::now()));
+                }
                 {
                     let mut tracking = self.tracking.lock().await;
                     tracking.call_active = false;
@@ -208,6 +371,7 @@ impl SharedState {
                     reason: Some("start_failed".to_string()),
                 })
                 .await;
+                ("admission_failed", None)
             }
         }
     }
@@ -248,7 +412,7 @@ impl SharedState {
         };
         match action {
             TriggerAction::Start => {
-                self.start_call_locked(source_label, keyword).await;
+                self.start_call_locked(source_label, keyword, None).await;
             }
             TriggerAction::Stop => {
                 self.stop_call_locked(format!("trigger_stop:{source_label}"))
@@ -259,7 +423,7 @@ impl SharedState {
                     self.stop_call_locked(format!("trigger_toggle:{source_label}"))
                         .await;
                 } else {
-                    self.start_call_locked(source_label, keyword).await;
+                    self.start_call_locked(source_label, keyword, None).await;
                 }
             }
         }
@@ -282,6 +446,8 @@ pub struct BridgeServer {
     config: AppConfig,
     token: String,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
+    #[cfg(test)]
+    fast_path_override: Option<Arc<dyn Services>>,
 }
 
 impl BridgeServer {
@@ -292,6 +458,8 @@ impl BridgeServer {
             config,
             token,
             backends,
+            #[cfg(test)]
+            fast_path_override: None,
         }
     }
 
@@ -304,6 +472,8 @@ impl BridgeServer {
             config,
             token,
             backends,
+            #[cfg(test)]
+            fast_path_override: None,
         }
     }
 
@@ -376,6 +546,15 @@ impl BridgeServer {
         );
 
         let default_backend_kind = self.config.bridge.backend;
+        let fast_path = if self.config.fast_path.enabled {
+            #[cfg(test)]
+            let override_runtime = self.fast_path_override;
+            #[cfg(not(test))]
+            let override_runtime: Option<Arc<dyn Services>> = None;
+            override_runtime.or_else(|| FastRuntime::start(&self.config))
+        } else {
+            None
+        };
         let shared = Arc::new(SharedState {
             config: self.config.clone(),
             default_backend_kind,
@@ -387,9 +566,11 @@ impl BridgeServer {
                 session_state: SessionState::Idle,
                 call_started_at: None,
                 last_activity_at: Instant::now(),
+                preflight: None,
             }),
             active_client: Mutex::new(None),
             next_client_id: AtomicU64::new(1),
+            fast_path,
         });
 
         // Backend event router -> active satellite client.
@@ -420,7 +601,8 @@ impl BridgeServer {
                             let mut tracking = event_shared.tracking.lock().await;
                             let matches_active = tracking.active_backend == Some(origin_kind)
                                 || (state == SessionState::Idle
-                                    && tracking.active_backend.is_none());
+                                    && tracking.active_backend.is_none()
+                                    && tracking.preflight.is_none());
                             if matches_active {
                                 tracking.session_state = state;
                                 if state == SessionState::Idle {
@@ -510,6 +692,7 @@ impl BridgeServer {
         }
 
         watchdog_task.abort();
+        shared.tracking.lock().await.clear_preflight();
         shared.stop_call_locked("bridge_shutdown".to_string()).await;
         shared.active_client.lock().await.take();
         for backend in self.backends.values() {
@@ -562,9 +745,13 @@ async fn handle_connection(
     // Register as the single active satellite session (superseding any stale previous session).
     {
         let mut active = shared.active_client.lock().await;
+        if shared.fast_path.is_some() {
+            shared.tracking.lock().await.clear_preflight();
+        }
         if let Some(prev) = active.replace(ActiveClient {
             id: client_id,
             accepts_downlink_24k: false,
+            muted: true,
             tx: out_tx.clone(),
         }) {
             info!(
@@ -606,6 +793,7 @@ async fn handle_connection(
                         && client.id == client_id
                     {
                         client.accepts_downlink_24k = accepts_downlink_24k;
+                        client.muted = muted;
                     }
                     info!(
                         %peer_addr,
@@ -637,6 +825,13 @@ async fn handle_connection(
                     keyword,
                 }) => {
                     let source_label = format!("{source:?}").to_ascii_lowercase();
+                    if shared.fast_path.is_some()
+                        && shared
+                            .begin_preflight(client_id, action, &source_label, keyword.as_deref())
+                            .await
+                    {
+                        continue;
+                    }
                     let shared_clone = Arc::clone(&shared);
                     tokio::spawn(async move {
                         shared_clone
@@ -645,6 +840,20 @@ async fn handle_connection(
                     });
                 }
                 Ok(ControlMessage::Mute { muted }) => {
+                    if shared.fast_path.is_some() {
+                        if let Some(client) = shared
+                            .active_client
+                            .lock()
+                            .await
+                            .as_mut()
+                            .filter(|c| c.id == client_id)
+                        {
+                            client.muted = muted;
+                        }
+                        if muted {
+                            shared.cancel_preflight(client_id).await;
+                        }
+                    }
                     debug!(client_id, muted, "Forwarding mute update to backends");
                     for backend in shared.backends.values() {
                         if let Err(err) = backend.set_muted(muted).await {
@@ -682,7 +891,13 @@ async fn handle_connection(
                         shared.touch_activity().await;
                     }
                     let active_kind = {
-                        let tracking = shared.tracking.lock().await;
+                        let mut tracking = shared.tracking.lock().await;
+                        if let Some(pending) = tracking.preflight.as_mut() {
+                            if pending.client_id == client_id {
+                                pending.accept(frame.pcm);
+                            }
+                            continue;
+                        }
                         tracking.active_backend
                     };
                     if let Some(kind) = active_kind {
@@ -726,6 +941,9 @@ async fn handle_connection(
         let mut active = shared.active_client.lock().await;
         if active.as_ref().is_some_and(|c| c.id == client_id) {
             active.take();
+            if shared.fast_path.is_some() {
+                shared.tracking.lock().await.clear_preflight();
+            }
             true
         } else {
             false

@@ -1,0 +1,502 @@
+use super::*;
+use crate::bridge::fast_path::{AsrReply, Execution, Intent, Job, Phrase};
+use crate::config::FastPathConfig;
+use crate::protocol::TriggerSource;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct MockServices {
+    text: Option<&'static str>,
+    applies: AtomicUsize,
+    checks: AtomicUsize,
+    runtime: Option<FastRuntime>,
+}
+
+impl MockServices {
+    fn new(text: Option<&'static str>) -> Self {
+        Self {
+            text,
+            applies: AtomicUsize::new(0),
+            checks: AtomicUsize::new(0),
+            runtime: None,
+        }
+    }
+}
+
+impl Services for MockServices {
+    fn armed(&self) -> bool {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+    fn asr_ready(&self) -> bool {
+        true
+    }
+    fn decode(&self, pcm: Vec<u8>) -> Job<'_, Option<AsrReply>> {
+        Box::pin(async move {
+            if let Some(runtime) = &self.runtime {
+                return runtime.decode(pcm).await;
+            }
+            self.text.map(|text| AsrReply {
+                text: text.into(),
+                logprob: Some(-0.1),
+                no_speech: Some(0.01),
+            })
+        })
+    }
+    fn execute(&self, intent: Intent, turn: Arc<Turn>) -> Job<'_, Execution> {
+        Box::pin(async move {
+            assert!(turn.may_dispatch());
+            self.applies.fetch_add(1, Ordering::Relaxed);
+            if let Some(runtime) = &self.runtime {
+                return runtime.execute(intent, turn).await;
+            }
+            let phrase = if intent.category().starts_with("ha_") {
+                use crate::bridge::fast_path::parse;
+                let Some(Intent::Ha(target, ..)) = parse("turn off office light", None) else {
+                    unreachable!()
+                };
+                Phrase::Ha(target, "off")
+            } else {
+                Phrase::Volume(20)
+            };
+            Execution {
+                phrase,
+                result: "mock_verified",
+                reply: Duration::ZERO,
+                verified: Duration::ZERO,
+            }
+        })
+    }
+    fn confirmation(&self, phrase: Phrase) -> Vec<u8> {
+        self.runtime.as_ref().map_or_else(
+            || vec![17; FRAME_BYTES * 8],
+            |runtime| runtime.confirmation(phrase),
+        )
+    }
+}
+
+#[derive(Default)]
+struct MockMuse {
+    legacy_events: bool,
+    events: Mutex<Option<mpsc::Sender<BackendEvent>>>,
+    starts: AtomicUsize,
+    replay: Mutex<Vec<Vec<u8>>>,
+}
+
+impl VoiceBackend for MockMuse {
+    fn name(&self) -> &'static str {
+        "mock-muse"
+    }
+    fn start(
+        &self,
+        events: mpsc::Sender<BackendEvent>,
+    ) -> crate::backends::BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move {
+            *self.events.lock().await = Some(events);
+            Ok(())
+        })
+    }
+    fn start_call(&self) -> crate::backends::BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            if self.legacy_events
+                && let Some(tx) = self.events.lock().await.as_ref()
+            {
+                let _ = tx
+                    .send(BackendEvent::State {
+                        state: SessionState::Listening,
+                        reason: None,
+                    })
+                    .await;
+            }
+            Ok(())
+        })
+    }
+    fn stop_call(
+        &self,
+        reason: String,
+    ) -> crate::backends::BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move {
+            if let Some(tx) = self.events.lock().await.as_ref() {
+                let _ = tx
+                    .send(BackendEvent::State {
+                        state: SessionState::Idle,
+                        reason: Some(reason),
+                    })
+                    .await;
+            }
+            Ok(())
+        })
+    }
+    fn send_uplink_pcm(
+        &self,
+        pcm: Vec<u8>,
+    ) -> crate::backends::BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move {
+            if self.legacy_events
+                && let Some(tx) = self.events.lock().await.as_ref()
+            {
+                let _ = tx.send(BackendEvent::DownlinkPcm(pcm.clone())).await;
+            }
+            self.replay.lock().await.push(pcm);
+            Ok(())
+        })
+    }
+    fn set_muted(&self, _: bool) -> crate::backends::BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn shutdown(&self) -> crate::backends::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+async fn launch(services: Arc<MockServices>) -> (Arc<MockMuse>, SocketAddr, oneshot::Sender<()>) {
+    let mut config = AppConfig::default();
+    config.fast_path.enabled = true;
+    launch_config(config, services, false).await
+}
+async fn launch_config(
+    mut config: AppConfig,
+    services: Arc<MockServices>,
+    legacy_events: bool,
+) -> (Arc<MockMuse>, SocketAddr, oneshot::Sender<()>) {
+    config.bridge.backend = BackendKind::MuseGadgetCall;
+    config.backends.muse_gadget_call.thread_id = "mock-side-thread".into();
+    let muse = Arc::new(MockMuse {
+        legacy_events,
+        ..Default::default()
+    });
+    let mut bridge = BridgeServer::new(config, "local-test".into(), muse.clone());
+    bridge.fast_path_override = Some(services);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    tokio::spawn(async move {
+        bridge
+            .run_with_listener(listener, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    (muse, address, stop)
+}
+
+async fn client(address: SocketAddr) -> Socket {
+    let mut req = format!("ws://{address}/ws").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Authorization", "Bearer local-test".parse().unwrap());
+    let (mut client, _) = connect_async(req).await.unwrap();
+    send(
+        &mut client,
+        ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            device_id: "mock-dot".into(),
+            muted: false,
+            accepts_downlink_24k: true,
+            audio_format: AudioFormat::default(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(receive(&mut client).await, Message::Text(msg) if matches!(
+        ControlMessage::from_json(&msg).unwrap(), ControlMessage::Welcome {session_state:SessionState::Idle,..}))
+    );
+    client
+}
+
+async fn send(client: &mut Socket, msg: ControlMessage) {
+    client
+        .send(Message::Text(msg.to_json().unwrap().into()))
+        .await
+        .unwrap();
+}
+
+async fn receive(client: &mut Socket) -> Message {
+    tokio::time::timeout(Duration::from_secs(5), client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
+async fn state(client: &mut Socket, wanted: SessionState) {
+    let Message::Text(msg) = receive(client).await else {
+        panic!("state must precede binary audio")
+    };
+    assert!(
+        matches!(ControlMessage::from_json(&msg).unwrap(), ControlMessage::State {state,..} if state==wanted),
+        "expected {wanted:?}, got {msg}"
+    );
+}
+
+async fn trigger(client: &mut Socket, action: TriggerAction) {
+    send(
+        client,
+        ControlMessage::Trigger {
+            action,
+            source: TriggerSource::WakeWord,
+            keyword: Some("hello_meta".into()),
+        },
+    )
+    .await;
+}
+
+async fn frame(client: &mut Socket, chunk: &[u8]) {
+    client
+        .send(Message::Binary(
+            AudioFrame {
+                kind: AudioFrameKind::Uplink,
+                seq: 0,
+                pcm: chunk.to_vec(),
+            }
+            .encode()
+            .into(),
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn immediate_stop_mute_disconnect_and_replacement_invalidate_capture() {
+    let services = Arc::new(MockServices::new(Some("volume up")));
+    let (muse, address, stop) = launch(services.clone()).await;
+    let mut dot = client(address).await;
+    trigger(&mut dot, TriggerAction::Start).await;
+    trigger(&mut dot, TriggerAction::Stop).await;
+    state(&mut dot, SessionState::Connecting).await;
+    state(&mut dot, SessionState::Idle).await;
+    trigger(&mut dot, TriggerAction::Start).await;
+    state(&mut dot, SessionState::Connecting).await;
+    send(&mut dot, ControlMessage::Mute { muted: true }).await;
+    state(&mut dot, SessionState::Idle).await;
+    send(&mut dot, ControlMessage::Mute { muted: false }).await;
+    trigger(&mut dot, TriggerAction::Start).await;
+    state(&mut dot, SessionState::Connecting).await;
+    let mut replacement = client(address).await;
+    drop(dot);
+    trigger(&mut replacement, TriggerAction::Start).await;
+    state(&mut replacement, SessionState::Connecting).await;
+    drop(replacement);
+    let mut final_dot = client(address).await;
+    send(&mut final_dot, ControlMessage::Ping { ts: 1.0 }).await;
+    assert!(
+        matches!(receive(&mut final_dot).await, Message::Text(msg) if
+        ControlMessage::from_json(&msg).unwrap()==(ControlMessage::Pong {ts:1.0}))
+    );
+    assert_eq!(services.applies.load(Ordering::Relaxed), 0);
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 0);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn queued_second_clause_and_ingress_full_block_dispatch_but_keep_replay() {
+    let make = |buffer| {
+        let (tx, rx) = mpsc::channel(buffer);
+        let turn = Arc::new(Turn::default());
+        (
+            Preflight {
+                client_id: 1,
+                turn,
+                audio: Some(tx),
+                replay: Vec::new(),
+                keep_replay: true,
+            },
+            rx,
+        )
+    };
+    let (mut pending, mut rx) = make(2);
+    pending.accept(vec![0; FRAME_BYTES]); // already queued trailing silence
+    pending.accept(2000i16.to_le_bytes().repeat(FRAME_BYTES / 2)); // already queued next clause
+    pending.turn.mark_endpoint(&mut rx);
+    assert!(pending.turn.speech_resumed.load(Ordering::Acquire));
+    assert!(!pending.turn.may_dispatch());
+    assert_eq!(pending.replay.len(), 2 * FRAME_BYTES);
+    let (mut pending, _rx) = make(1);
+    pending.accept(vec![0; FRAME_BYTES]);
+    pending.accept(vec![1; FRAME_BYTES]);
+    assert!(!pending.turn.may_dispatch());
+    assert!(!pending.turn.incomplete.load(Ordering::Acquire));
+    assert_eq!(pending.replay.len(), 2 * FRAME_BYTES);
+    for _ in 0..=(REPLAY_MAX_BYTES / FRAME_BYTES) {
+        pending.accept(vec![1; FRAME_BYTES]);
+    }
+    assert!(pending.turn.incomplete.load(Ordering::Acquire));
+    assert!(pending.replay.len() <= REPLAY_MAX_BYTES);
+}
+
+async fn paced_pcm(dot: &mut Socket, input: &[u8]) -> Vec<u8> {
+    let mut all = input.to_vec();
+    all.resize(
+        input.len().next_multiple_of(FRAME_BYTES) + 24 * FRAME_BYTES,
+        0,
+    );
+    let mut period = tokio::time::interval(Duration::from_millis(20));
+    period.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    for chunk in all.chunks(FRAME_BYTES) {
+        period.tick().await;
+        frame(dot, chunk).await;
+    }
+    all
+}
+
+async fn verify_confirmation(dot: &mut Socket, expected: &[u8]) {
+    state(dot, SessionState::Speaking).await;
+    let mut actual = Vec::new();
+    loop {
+        match receive(dot).await {
+            Message::Binary(packet) => {
+                let frame = AudioFrame::decode(&packet).unwrap();
+                assert_eq!(frame.kind, AudioFrameKind::Downlink);
+                actual.extend(frame.pcm);
+            }
+            Message::Text(msg) => {
+                assert!(matches!(
+                    ControlMessage::from_json(&msg).unwrap(),
+                    ControlMessage::State {
+                        state: SessionState::Idle,
+                        ..
+                    }
+                ));
+                break;
+            }
+            other => panic!("unexpected fast path output {other:?}"),
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn matched_path_plays_full_confirmation_without_muse() {
+    let services = Arc::new(MockServices::new(Some("what is the volume")));
+    let (muse, address, stop) = launch(services.clone()).await;
+    let mut dot = client(address).await;
+    trigger(&mut dot, TriggerAction::Start).await;
+    state(&mut dot, SessionState::Connecting).await;
+    paced_pcm(&mut dot, &2000i16.to_le_bytes().repeat(320)).await;
+    verify_confirmation(&mut dot, &vec![17; FRAME_BYTES * 8]).await;
+    assert_eq!(services.applies.load(Ordering::Relaxed), 1);
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 0);
+    stop.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn asr_worker_loss_replays_prefix_once_before_first_live_frame() {
+    let services = Arc::new(MockServices::new(None));
+    let (muse, address, stop) = launch(services.clone()).await;
+    let mut dot = client(address).await;
+    trigger(&mut dot, TriggerAction::Start).await;
+    state(&mut dot, SessionState::Connecting).await;
+    let sent = paced_pcm(&mut dot, &2000i16.to_le_bytes().repeat(320)).await;
+    state(&mut dot, SessionState::Listening).await;
+    frame(&mut dot, &[77; FRAME_BYTES]).await;
+    send(&mut dot, ControlMessage::Ping { ts: 2.0 }).await;
+    let _ = receive(&mut dot).await;
+    let replay = muse.replay.lock().await;
+    assert_eq!(replay.concat(), [sent, vec![77; FRAME_BYTES]].concat());
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 1);
+    assert_eq!(services.applies.load(Ordering::Relaxed), 0);
+    stop.send(()).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires private local MLX installation, generated PCM and confirmation cache"]
+async fn synthetic_pcm_bridge_with_real_warm_asr() {
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_target(false)
+        .with_writer(std::io::stdout)
+        .try_init()
+        .ok();
+    let runtime_dir = PathBuf::from(std::env::var_os("MINGDOT_TEST_RUNTIME").unwrap());
+    let config = FastPathConfig {
+        python: std::env::var_os("MINGDOT_TEST_PYTHON").unwrap().into(),
+        model_dir: std::env::var_os("MINGDOT_TEST_MODEL").unwrap().into(),
+        runtime_dir: runtime_dir.clone(),
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let (runtime, _arming_dir) = FastRuntime::test_asr_and_pcm(&config).await;
+    println!("worker prewarm_ms={}", start.elapsed().as_millis());
+    let mut services = MockServices::new(None);
+    services.runtime = Some(runtime);
+    let services = Arc::new(services);
+    let (muse, address, stop) = launch(services.clone()).await;
+    let mut dot = client(address).await;
+    for i in 0..20 {
+        let kind = i % 5;
+        let input = std::fs::read(runtime_dir.join(format!("sample-{kind}.pcm"))).unwrap();
+        trigger(&mut dot, TriggerAction::Start).await;
+        state(&mut dot, SessionState::Connecting).await;
+        let sent = paced_pcm(&mut dot, &input).await;
+        if kind == 2 {
+            state(&mut dot, SessionState::Listening).await;
+            send(&mut dot, ControlMessage::Ping { ts: 3.0 }).await;
+            let _ = receive(&mut dot).await;
+            let expected_frames = muse.replay.lock().await.concat();
+            assert!(expected_frames.ends_with(&sent));
+            trigger(&mut dot, TriggerAction::Stop).await;
+            state(&mut dot, SessionState::Idle).await;
+        } else {
+            let phrase = if matches!(kind, 0 | 3) {
+                let Some(Intent::Ha(target, ..)) =
+                    crate::bridge::fast_path::parse("turn off office light", None)
+                else {
+                    unreachable!()
+                };
+                Phrase::Ha(target, "off")
+            } else {
+                Phrase::Volume(20)
+            };
+            verify_confirmation(&mut dot, &services.confirmation(phrase)).await;
+        }
+    }
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 4);
+    assert_eq!(services.applies.load(Ordering::Relaxed), 16);
+    stop.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn absent_and_disabled_fast_path_match_legacy_wire_bytes_without_asr() {
+    async fn trace(config: AppConfig) -> Vec<Message> {
+        let services = Arc::new(MockServices::new(Some("volume up")));
+        let (muse, address, stop) = launch_config(config, services.clone(), true).await;
+        let mut dot = client(address).await;
+        trigger(&mut dot, TriggerAction::Start).await;
+        let connecting = receive(&mut dot).await;
+        let listening = receive(&mut dot).await;
+        frame(&mut dot, &[41; FRAME_BYTES]).await;
+        let pcm = receive(&mut dot).await;
+        trigger(&mut dot, TriggerAction::Stop).await;
+        let idle = receive(&mut dot).await;
+        assert_eq!(muse.starts.load(Ordering::Relaxed), 1);
+        assert_eq!(services.checks.load(Ordering::Relaxed), 0);
+        assert_eq!(services.applies.load(Ordering::Relaxed), 0);
+        stop.send(()).unwrap();
+        vec![connecting, listening, pcm, idle]
+    }
+    let absent = trace(toml::from_str("").unwrap()).await;
+    let disabled = trace(toml::from_str("[fast_path]\nenabled=false\n").unwrap()).await;
+    let expected = vec![
+        Message::Text(r#"{"type":"state","state":"connecting"}"#.into()),
+        Message::Text(r#"{"type":"state","state":"listening"}"#.into()),
+        Message::Binary(
+            AudioFrame {
+                kind: AudioFrameKind::Downlink,
+                seq: 0,
+                pcm: vec![41; FRAME_BYTES],
+            }
+            .encode()
+            .into(),
+        ),
+        Message::Text(r#"{"type":"state","state":"idle","reason":"trigger_stop:wakeword"}"#.into()),
+    ];
+    assert_eq!(disabled, expected);
+    assert_eq!(absent, expected);
+}

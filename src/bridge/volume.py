@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import stat
@@ -20,14 +21,14 @@ def read_volume():
         return percent, (info.st_ino, info.st_ctime_ns)
 
 
-def set_volume(requested):
+def set_volume(requested, before=None):
     if not 0 <= requested <= 100:
         raise ValueError("volume must be 0–100 percent")
     # Match biscuit-audio's 30-step scale and published whole percentages.
     expected = round(round(requested * 30 / 100) * 100 / 30)
-    before, revision = read_volume()
-    if before == expected:
-        return before
+    current, revision = read_volume() if before is None else before
+    if current == expected:
+        return current
 
     fd = os.open(AUDIO_DIR + "/control", os.O_WRONLY | OPEN_FLAGS)
     try:
@@ -46,8 +47,45 @@ def set_volume(requested):
     raise TimeoutError("native volume did not confirm the requested step; read before retrying")
 
 
-signal.alarm(2)
-try:
-    print(set_volume(int(sys.argv[1])) if len(sys.argv) > 1 else read_volume()[0])
-except (OSError, ValueError) as err:
-    sys.exit(str(err))
+def step_volume(delta):
+    if delta not in (-1, 1):
+        raise ValueError("volume adjustment must be one step")
+    before = read_volume()
+    step = round(before[0] * 30 / 100)
+    next_step = max(0, min(30, step + delta))
+    return set_volume(round(next_step * 100 / 30), before)
+
+
+def stream():
+    for line in sys.stdin:
+        signal.alarm(2)
+        try:
+            request = json.loads(line)
+            action = request["action"]
+            value = request.get("value")
+            if action == "read":
+                actual = read_volume()[0]
+            elif action == "set" and type(value) is int:
+                actual = set_volume(value)
+            elif action == "step" and type(value) is int:
+                actual = step_volume(value)
+            else:
+                raise ValueError("unsupported volume command")
+            print(json.dumps({"percent": actual}), flush=True)
+        except (OSError, ValueError, KeyError, TypeError):
+            print('{"error":true}', flush=True)
+        finally:
+            signal.alarm(0)
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "stream":
+    stream()
+else:
+    signal.alarm(2)
+    try:
+        if len(sys.argv) > 1 and sys.argv[1] == "step":
+            print(step_volume(int(sys.argv[2])))
+        else:
+            print(set_volume(int(sys.argv[1])) if len(sys.argv) > 1 else read_volume()[0])
+    except (OSError, ValueError) as err:
+        sys.exit(str(err))

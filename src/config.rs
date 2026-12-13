@@ -432,12 +432,25 @@ impl Default for DeployConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub bridge: BridgeConfig,
+    pub fast_path: FastPathConfig,
     pub pipewire: PipeWireConfig,
     pub backends: BackendsConfig,
     pub satellite: SatelliteConfig,
     pub deploy: DeployConfig,
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FastPathConfig {
+    pub enabled: bool,
+    /// Private runtime directory containing the arming file and versioned PCM cache.
+    pub runtime_dir: PathBuf,
+    pub python: PathBuf,
+    pub model_dir: PathBuf,
+    /// Existing OpenSSH destination for the mapped Home Assistant executor.
+    pub ha_ssh_host: String,
 }
 
 impl AppConfig {
@@ -454,6 +467,18 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        let fast = &self.fast_path;
+        if fast.enabled
+            && (!fast.runtime_dir.is_absolute()
+                || !fast.python.is_absolute()
+                || !fast.model_dir.is_absolute()
+                || fast.ha_ssh_host.trim().is_empty()
+                || self.backends.muse_gadget_call.thread_id.trim().is_empty())
+        {
+            return Err(ConfigError::Validation(
+                "enabled fast_path requires absolute runtime, Python and model paths, a configured HA SSH host, and a pinned Muse thread".into(),
+            ));
+        }
         if self.bridge.port == 0 {
             return Err(ConfigError::Validation("bridge.port must be > 0".into()));
         }
