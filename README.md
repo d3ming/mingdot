@@ -36,6 +36,13 @@ Home Assistant and volume phrases before a Muse call. It is off by default.
 See [Dot stability and recovery](docs/DOT-STABILITY.md) for persistent
 diagnostics and the order for isolating playback or restart problems.
 
+### Echo Show 5 (2nd gen, `cronos`)
+
+Follow [the Echo Show 5 setup guide](docs/ECHO-SHOW-5-SETUP.md) to unlock a
+2nd-generation Echo Show 5 (`C76N8S` / `cronos`) with `amonet-cronos` and
+install **TECHO5** straight from TWRP for Home Assistant voice + touchscreen
+dashboard support. See also [the Cronos evaluation spec](docs/issues/echo-show-5-cronos.md).
+
 ## Upstream dotdot
 
 [![CI](https://github.com/buddyh/dotdot/actions/workflows/ci.yml/badge.svg)](https://github.com/buddyh/dotdot/actions/workflows/ci.yml)
