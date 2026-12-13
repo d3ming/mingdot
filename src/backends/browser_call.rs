@@ -387,8 +387,9 @@ impl VoiceBackend for BrowserCallBackend {
                     );
                     monitor_flag.store(false, std::sync::atomic::Ordering::Release);
                     inner.call_active = false;
-                    if let Some(h) = inner.downlink_task.take() {
-                        h.abort();
+                    if let Some(task) = inner.downlink_task.take() {
+                        task.abort();
+                        let _ = task.await;
                     }
                     let events_tx = inner.events.clone();
                     drop(inner);
@@ -416,11 +417,13 @@ impl VoiceBackend for BrowserCallBackend {
             self.call_active_flag
                 .store(false, std::sync::atomic::Ordering::Release);
             let mut inner = self.inner.lock().await;
-            if let Some(handle) = inner.monitor_task.take() {
-                handle.abort();
+            if let Some(task) = inner.monitor_task.take() {
+                task.abort();
+                let _ = task.await;
             }
-            if let Some(handle) = inner.downlink_task.take() {
-                handle.abort();
+            if let Some(task) = inner.downlink_task.take() {
+                task.abort();
+                let _ = task.await;
             }
 
             if let Some(browser) = inner.browser.as_mut()

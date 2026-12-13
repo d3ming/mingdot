@@ -3,34 +3,17 @@ use crate::backends::modular::UtteranceVad;
 use crate::bridge::gaoming::{CAPTURE_MS, ENDPOINT_MS, Timing, parse};
 
 impl SharedState {
-    pub(super) async fn begin_preflight(
+    pub(super) fn begin_preflight(
         self: &Arc<Self>,
+        state: &mut BridgeState,
         client_id: u64,
-        action: TriggerAction,
-        source: &str,
         keyword: Option<&str>,
     ) -> bool {
         let Some(services) = self.gaoming.as_ref() else {
             return false;
         };
-        if action == TriggerAction::Stop {
-            return self.cancel_preflight(client_id).await;
-        }
-        let active = self.active_client.lock().await;
-        let Some(client) = active.as_ref().filter(|client| client.id == client_id) else {
-            return true;
-        };
-        let mut tracking = self.tracking.lock().await;
-        if tracking.preflight.is_some() {
-            drop(tracking);
-            drop(active);
-            if action == TriggerAction::Toggle {
-                self.cancel_preflight(client_id).await;
-            }
-            return true;
-        }
-        if tracking.session_state != SessionState::Idle
-            || client.muted
+        let client = &state.clients[&client_id];
+        if client.muted != Some(false)
             || !services.armed()
             || !services.asr_ready()
             || self.config.bridge.resolve_backend_for_keyword(keyword)
@@ -47,14 +30,13 @@ impl SharedState {
         }
         let (tx, rx) = mpsc::channel(32);
         let turn = Arc::new(Turn::default());
-        tracking.preflight = Some(Preflight {
+        state.preflight = Some(Preflight {
             client_id,
             turn: turn.clone(),
             audio: Some(tx),
             replay: Vec::new(),
             keep_replay: true,
         });
-        tracking.session_state = SessionState::Connecting;
         if client
             .control(ControlMessage::State {
                 state: SessionState::Connecting,
@@ -62,70 +44,36 @@ impl SharedState {
             })
             .is_err()
         {
-            tracking.clear_preflight();
+            state.clear_preflight();
             return true;
         }
         let session = self.clone();
         let keyword = keyword.map(str::to_owned);
-        let source = source.to_owned();
         tokio::spawn(async move {
-            session
-                .run_preflight(turn, rx, &source, keyword.as_deref())
-                .await;
+            session.run_preflight(turn, rx, keyword.as_deref()).await;
         });
         true
     }
 
-    pub(super) async fn cancel_preflight(&self, client_id: u64) -> bool {
-        let active = self.active_client.lock().await;
-        let mut tracking = self.tracking.lock().await;
-        if !tracking
-            .preflight
-            .as_ref()
-            .is_some_and(|pending| pending.client_id == client_id)
-        {
-            return false;
-        }
-        tracking.clear_preflight();
-        if let Some(client) = active.as_ref().filter(|client| client.id == client_id) {
-            let _ = client.control(ControlMessage::State {
-                state: SessionState::Idle,
-                reason: None,
-            });
-        }
-        true
-    }
-
     pub(super) async fn preflight_output(&self, turn: &Turn, output: PreflightOutput) -> bool {
-        let active = self.active_client.lock().await;
-        let mut tracking = self.tracking.lock().await;
-        let Some(pending) = tracking
-            .preflight
-            .as_mut()
-            .filter(|pending| pending.is(turn))
-        else {
+        let mut state = self.state.lock().await;
+        let Some(pending) = state.preflight.as_mut().filter(|pending| pending.is(turn)) else {
             return false;
         };
-        let Some(client) = active
-            .as_ref()
-            .filter(|client| client.id == pending.client_id && !client.muted)
-        else {
-            return false;
-        };
+        let owner = pending.client_id;
         match output {
             PreflightOutput::Speaking => {
                 pending.audio = None;
                 pending.replay.clear();
                 pending.keep_replay = false;
-                tracking.session_state = SessionState::Speaking;
-                client
+                state.clients[&owner]
                     .control(ControlMessage::State {
                         state: SessionState::Speaking,
                         reason: None,
                     })
                     .is_ok()
             }
-            PreflightOutput::Frame(pcm, seq) => client
+            PreflightOutput::Frame(pcm, seq) => state.clients[&owner]
                 .tx
                 .try_send(Message::Binary(
                     AudioFrame {
@@ -138,8 +86,8 @@ impl SharedState {
                 ))
                 .is_ok(),
             PreflightOutput::Idle => {
-                tracking.clear_preflight();
-                client
+                state.clear_preflight();
+                state.clients[&owner]
                     .control(ControlMessage::State {
                         state: SessionState::Idle,
                         reason: None,
@@ -153,7 +101,6 @@ impl SharedState {
         &self,
         turn: Arc<Turn>,
         mut audio: mpsc::Receiver<Vec<u8>>,
-        source: &str,
         keyword: Option<&str>,
     ) {
         let services = self.gaoming.as_ref().expect("preflight service");
@@ -170,7 +117,7 @@ impl SharedState {
                 }
                 if let Some(pcm) = vad.push_frame(&frame) {
                     // Publish the boundary and drain queued frames while the producer is fenced.
-                    let _tracking = self.tracking.lock().await;
+                    let _tracking = self.state.lock().await;
                     turn.mark_endpoint(&mut audio);
                     return Some(pcm);
                 }
@@ -272,7 +219,7 @@ impl SharedState {
             tokio::time::sleep(Duration::from_millis(300)).await;
             self.preflight_output(&turn, PreflightOutput::Idle).await;
         } else {
-            let (fallback, replay) = self.start_call_locked(source, keyword, Some(&turn)).await;
+            let (fallback, replay) = self.start_fallback(keyword, &turn).await;
             if let Some(replay) = replay {
                 Self::record_timing(
                     services,

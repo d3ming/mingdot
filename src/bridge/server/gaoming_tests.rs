@@ -3,7 +3,7 @@ use crate::bridge::gaoming::{AsrReply, BedroomReply, Execution, Intent, Job, Phr
 use crate::config::GaomingConfig;
 use crate::protocol::TriggerSource;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -90,7 +90,15 @@ struct MockMuse {
     legacy_events: bool,
     events: Mutex<Option<mpsc::Sender<BackendEvent>>>,
     starts: AtomicUsize,
+    stops: AtomicUsize,
+    stop_gate: Mutex<Option<StopGate>>,
+    muted: AtomicBool,
     replay: Mutex<Vec<Vec<u8>>>,
+}
+
+struct StopGate {
+    entered: oneshot::Sender<()>,
+    finish: oneshot::Receiver<()>,
 }
 
 impl VoiceBackend for MockMuse {
@@ -127,6 +135,7 @@ impl VoiceBackend for MockMuse {
         reason: String,
     ) -> crate::backends::BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
+            self.stops.fetch_add(1, Ordering::Relaxed);
             if let Some(tx) = self.events.lock().await.as_ref() {
                 let _ = tx
                     .send(BackendEvent::State {
@@ -134,6 +143,10 @@ impl VoiceBackend for MockMuse {
                         reason: Some(reason),
                     })
                     .await;
+            }
+            if let Some(gate) = self.stop_gate.lock().await.take() {
+                let _ = gate.entered.send(());
+                let _ = gate.finish.await;
             }
             Ok(())
         })
@@ -144,6 +157,7 @@ impl VoiceBackend for MockMuse {
     ) -> crate::backends::BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
             if self.legacy_events
+                && !self.muted.load(Ordering::Relaxed)
                 && let Some(tx) = self.events.lock().await.as_ref()
             {
                 let _ = tx.send(BackendEvent::DownlinkPcm(pcm.clone())).await;
@@ -152,8 +166,11 @@ impl VoiceBackend for MockMuse {
             Ok(())
         })
     }
-    fn set_muted(&self, _: bool) -> crate::backends::BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(async { Ok(()) })
+    fn set_muted(&self, muted: bool) -> crate::backends::BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move {
+            self.muted.store(muted, Ordering::Relaxed);
+            Ok(())
+        })
     }
     fn shutdown(&self) -> crate::backends::BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -193,6 +210,10 @@ async fn launch_config(
 }
 
 async fn client(address: SocketAddr) -> Socket {
+    connect_satellite(address, "mock-dot", false, true).await
+}
+
+async fn connect_satellite(address: SocketAddr, name: &str, muted: bool, native: bool) -> Socket {
     let mut req = format!("ws://{address}/ws").into_client_request().unwrap();
     req.headers_mut()
         .insert("Authorization", "Bearer local-test".parse().unwrap());
@@ -201,9 +222,9 @@ async fn client(address: SocketAddr) -> Socket {
         &mut client,
         ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
-            device_id: "mock-dot".into(),
-            muted: false,
-            accepts_downlink_24k: true,
+            device_id: name.into(),
+            muted,
+            accepts_downlink_24k: native,
             audio_format: AudioFormat::default(),
         },
     )
@@ -267,8 +288,134 @@ async fn frame(client: &mut Socket, chunk: &[u8]) {
         .unwrap();
 }
 
+async fn ping(satellite: &mut Socket, ts: f64) {
+    send(satellite, ControlMessage::Ping { ts }).await;
+    let Message::Text(msg) = receive(satellite).await else {
+        panic!("idle satellite received someone else's audio instead of Pong");
+    };
+    assert_eq!(
+        ControlMessage::from_json(&msg).unwrap(),
+        ControlMessage::Pong { ts }
+    );
+}
+
+async fn busy(satellite: &mut Socket, action: TriggerAction) {
+    trigger(satellite, action).await;
+    let Message::Text(msg) = receive(satellite).await else {
+        panic!("busy satellite received another turn's audio");
+    };
+    assert_eq!(
+        ControlMessage::from_json(&msg).unwrap(),
+        ControlMessage::State {
+            state: SessionState::Idle,
+            reason: Some("bridge_busy".into()),
+        }
+    );
+}
+
+async fn expect_audio(satellite: &mut Socket, kind: AudioFrameKind, pcm: &[u8]) {
+    let Message::Binary(packet) = receive(satellite).await else {
+        panic!("turn owner did not receive audio");
+    };
+    let frame = AudioFrame::decode(&packet).unwrap();
+    assert_eq!(frame.kind, kind);
+    assert_eq!(frame.pcm, pcm);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_satellites_share_muse_without_sharing_audio_or_controls() {
+    let services = Arc::new(MockServices::new(None));
+    let (muse, address, stop) = launch_config(AppConfig::default(), services, true).await;
+    let mut dot = connect_satellite(address, "echo-dot", false, false).await;
+    let mut show = connect_satellite(address, "echo-show", true, true).await;
+    ping(&mut dot, 1.0).await;
+    ping(&mut show, 2.0).await;
+    trigger(&mut dot, TriggerAction::Start).await;
+    state(&mut dot, SessionState::Connecting).await;
+    state(&mut dot, SessionState::Listening).await;
+
+    send(&mut show, ControlMessage::Mute { muted: true }).await;
+    trigger(&mut show, TriggerAction::Stop).await;
+    ping(&mut show, 2.5).await;
+    assert!(!muse.muted.load(Ordering::Relaxed));
+    // An unmuted second satellite still cannot send microphone audio into
+    // the first satellite's turn.
+    send(&mut show, ControlMessage::Mute { muted: false }).await;
+    frame(&mut show, &[52; FRAME_BYTES]).await;
+    busy(&mut show, TriggerAction::Toggle).await;
+    ping(&mut show, 3.0).await;
+    frame(&mut dot, &[41; FRAME_BYTES]).await;
+    expect_audio(&mut dot, AudioFrameKind::Downlink, &[41; FRAME_BYTES]).await;
+    ping(&mut show, 4.0).await;
+    assert_eq!(*muse.replay.lock().await, vec![vec![41; FRAME_BYTES]]);
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 1);
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 0);
+
+    let (entered, in_stop) = oneshot::channel();
+    let (finish, teardown) = oneshot::channel();
+    *muse.stop_gate.lock().await = Some(StopGate {
+        entered,
+        finish: teardown,
+    });
+    trigger(&mut dot, TriggerAction::Stop).await;
+    tokio::time::timeout(Duration::from_secs(2), in_stop)
+        .await
+        .unwrap()
+        .unwrap();
+    // The backend already emitted Idle but still owns the pairing until it
+    // finishes. Even a late frame from that call cannot go to the next owner.
+    busy(&mut show, TriggerAction::Start).await;
+    muse.events
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .send(BackendEvent::DownlinkPcm24k(vec![99; 960]))
+        .await
+        .unwrap();
+    finish.send(()).unwrap();
+    state(&mut dot, SessionState::Idle).await;
+    trigger(&mut show, TriggerAction::Start).await;
+    state(&mut show, SessionState::Connecting).await;
+    state(&mut show, SessionState::Listening).await;
+    muse.events
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .send(BackendEvent::DownlinkPcm24k(vec![63; 960]))
+        .await
+        .unwrap();
+    expect_audio(&mut show, AudioFrameKind::Downlink24k, &[63; 960]).await;
+    ping(&mut dot, 5.0).await;
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 2);
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
+    stop.send(()).unwrap();
+}
+
 #[tokio::test]
-async fn immediate_stop_mute_disconnect_and_replacement_invalidate_capture() {
+async fn gaoming_capture_survives_another_satellite_joining_and_mutes_locally() {
+    let services = Arc::new(MockServices::new(Some("volume up")));
+    let (muse, address, stop) = launch(services.clone()).await;
+    let mut dot = client(address).await;
+    trigger(&mut dot, TriggerAction::Start).await;
+    state(&mut dot, SessionState::Connecting).await;
+    let mut show = connect_satellite(address, "echo-show", true, true).await;
+    busy(&mut show, TriggerAction::Start).await;
+    send(&mut show, ControlMessage::Mute { muted: true }).await;
+    trigger(&mut show, TriggerAction::Stop).await;
+    frame(&mut show, &[52; FRAME_BYTES]).await;
+    ping(&mut show, 1.0).await;
+    paced_pcm(&mut dot, &2000i16.to_le_bytes().repeat(320)).await;
+    verify_confirmation(&mut dot, &vec![17; FRAME_BYTES * 8]).await;
+    ping(&mut show, 2.0).await;
+    assert_eq!(services.applies.load(Ordering::Relaxed), 1);
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 0);
+    stop.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn immediate_stop_mute_and_disconnect_invalidate_only_the_owners_capture() {
     let services = Arc::new(MockServices::new(Some("volume up")));
     let (muse, address, stop) = launch(services.clone()).await;
     let mut dot = client(address).await;
@@ -283,17 +430,31 @@ async fn immediate_stop_mute_disconnect_and_replacement_invalidate_capture() {
     send(&mut dot, ControlMessage::Mute { muted: false }).await;
     trigger(&mut dot, TriggerAction::Start).await;
     state(&mut dot, SessionState::Connecting).await;
-    let mut replacement = client(address).await;
+    let mut show = connect_satellite(address, "echo-show", false, true).await;
     drop(dot);
-    trigger(&mut replacement, TriggerAction::Start).await;
-    state(&mut replacement, SessionState::Connecting).await;
-    drop(replacement);
-    let mut final_dot = client(address).await;
-    send(&mut final_dot, ControlMessage::Ping { ts: 1.0 }).await;
-    assert!(
-        matches!(receive(&mut final_dot).await, Message::Text(msg) if
-        ControlMessage::from_json(&msg).unwrap()==(ControlMessage::Pong {ts:1.0}))
-    );
+    // Wait for the close on the other socket, then acquire without reconnecting.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            trigger(&mut show, TriggerAction::Start).await;
+            let Message::Text(msg) = receive(&mut show).await else {
+                panic!("expected State")
+            };
+            match ControlMessage::from_json(&msg).unwrap() {
+                ControlMessage::State {
+                    state: SessionState::Connecting,
+                    ..
+                } => break,
+                ControlMessage::State {
+                    state: SessionState::Idle,
+                    reason: Some(reason),
+                } if reason == "bridge_busy" => tokio::task::yield_now().await,
+                other => panic!("unexpected state: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    ping(&mut show, 1.0).await;
     assert_eq!(services.applies.load(Ordering::Relaxed), 0);
     assert_eq!(muse.starts.load(Ordering::Relaxed), 0);
     stop.send(()).unwrap();

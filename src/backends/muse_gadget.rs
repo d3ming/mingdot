@@ -1217,11 +1217,12 @@ impl VoiceBackend for MuseGadgetBackend {
 
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
-            {
-                let inner = self.inner.lock().await;
-                if inner.active.is_some() {
-                    return Ok(());
-                }
+            if self.call_active_flag.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let previous = self.inner.lock().await.active.take();
+            if let Some(previous) = previous {
+                let _ = previous.task.await;
             }
 
             let state_dir = self.config.resolve_muse_gadget_state_dir();
@@ -1430,7 +1431,6 @@ impl VoiceBackend for MuseGadgetBackend {
             let (stop_tx, mut stop_rx) = oneshot::channel();
             let call_active_flag = Arc::clone(&self.call_active_flag);
             let muted_flag = Arc::clone(&self.muted_flag);
-            let inner_ref = Arc::clone(&self.inner);
 
             let rms_thresh = cfg.speaking_rms_threshold;
             let hold = Duration::from_millis(cfg.speaking_hold_ms);
@@ -1735,10 +1735,8 @@ impl VoiceBackend for MuseGadgetBackend {
                 .await;
 
                 call_active_flag.store(false, Ordering::Release);
-                {
-                    let mut inner = inner_ref.lock().await;
-                    inner.active.take();
-                }
+                // Keep the handle available for stop_call to join, including
+                // when a stop races this final event on remote hangup.
                 if let Some(tx) = &events_tx {
                     let _ = tx
                         .send(BackendEvent::State {

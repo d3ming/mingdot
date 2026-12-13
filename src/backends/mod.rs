@@ -44,8 +44,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait VoiceBackend: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Call events use one FIFO per backend. A terminal `State::Idle` must be
+    /// the last event from a call that ends on its own.
     fn start(&self, events: mpsc::Sender<BackendEvent>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>>;
+    /// Quiesce the call's event producers before returning, including on error.
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>>;
     fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn set_muted(&self, muted: bool) -> BoxFuture<'_, Result<(), BackendError>>;

@@ -614,15 +614,17 @@ impl VoiceBackend for ModularPipelineBackend {
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
             let mut guard = self.state.lock().await;
-            if let Some(task) = guard.turn_task.take() {
-                task.abort();
-            }
+            let task = guard.turn_task.take();
             guard.call_active = false;
             guard.busy = false;
             guard.vad.reset();
             guard.history.clear();
             let events = guard.events.clone();
             drop(guard);
+            if let Some(task) = task {
+                task.abort();
+                let _ = task.await;
+            }
 
             if let Some(tx) = events {
                 let _ = tx

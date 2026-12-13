@@ -1,0 +1,576 @@
+use super::*;
+use tokio::sync::oneshot;
+
+pub(super) struct Satellite {
+    pub(super) accepts_downlink_24k: bool,
+    // None preserves the legacy behavior of a trigger before Hello, but does
+    // not authorize Gaoming capture before the satellite declares its mute state.
+    pub(super) muted: Option<bool>,
+    pub(super) tx: mpsc::Sender<Message>,
+}
+
+impl Satellite {
+    pub(super) fn control(&self, message: ControlMessage) -> Result<()> {
+        self.tx.try_send(Message::Text(message.to_json()?.into()))?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct BridgeState {
+    pub(super) clients: HashMap<u64, Satellite>,
+    pub(super) preflight: Option<Preflight>,
+    call: Option<Call>,
+    next_call_id: u64,
+    downlink_seq: u32,
+    shutting_down: bool,
+}
+
+struct Call {
+    id: u64,
+    owner: u64,
+    kind: BackendKind,
+    phase: CallPhase,
+    state: SessionState,
+    last_activity: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum CallPhase {
+    Starting { fallback: bool },
+    Active { since: Instant },
+    Stopping,
+}
+
+impl BridgeState {
+    pub(super) fn state_for(&self, client_id: u64) -> SessionState {
+        if let Some(pending) = &self.preflight
+            && pending.client_id == client_id
+        {
+            return if pending.keep_replay {
+                SessionState::Connecting
+            } else {
+                SessionState::Speaking
+            };
+        }
+        self.call
+            .as_ref()
+            .filter(|call| call.owner == client_id)
+            .map_or(SessionState::Idle, |call| call.state)
+    }
+
+    fn control(&self, id: u64, msg: ControlMessage) {
+        if let Some(client) = self.clients.get(&id)
+            && let Err(err) = client.control(msg)
+        {
+            debug!(client_id = id, %err, "Dropping control frame to slow or closed satellite");
+        }
+    }
+
+    fn send_state(&self, id: u64, state: SessionState, reason: Option<String>) {
+        self.control(id, ControlMessage::State { state, reason });
+    }
+
+    pub(super) fn clear_preflight(&mut self) {
+        if let Some(pending) = self.preflight.take() {
+            pending.turn.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    fn cancel_preflight(&mut self, owner: u64) {
+        if self
+            .preflight
+            .as_ref()
+            .is_some_and(|p| p.client_id == owner)
+        {
+            self.clear_preflight();
+            self.send_state(owner, SessionState::Idle, None);
+        }
+    }
+
+    fn reserve_call(&mut self, owner: u64, kind: BackendKind, fallback: bool) -> u64 {
+        let id = self.next_call_id;
+        self.next_call_id += 1;
+        self.call = Some(Call {
+            id,
+            owner,
+            kind,
+            phase: CallPhase::Starting { fallback },
+            state: SessionState::Connecting,
+            last_activity: Instant::now(),
+        });
+        id
+    }
+
+    fn route_event(&mut self, kind: BackendKind, event: BackendEvent) {
+        let Some(call) = self
+            .call
+            .as_mut()
+            .filter(|call| call.kind == kind && call.state != SessionState::Idle)
+        else {
+            return;
+        };
+        let owner = call.owner;
+        if matches!(call.phase, CallPhase::Stopping) {
+            return;
+        }
+        if matches!(call.phase, CallPhase::Starting { fallback: true }) {
+            // Muse is opening during fallback. Until the recorded prefix has
+            // been replayed, Gaoming still owns the satellite's wire state.
+            if matches!(
+                event,
+                BackendEvent::State {
+                    state: SessionState::Idle,
+                    ..
+                }
+            ) {
+                call.state = SessionState::Idle;
+            }
+            return;
+        }
+        let native = matches!(&event, BackendEvent::DownlinkPcm24k(_));
+        match event {
+            BackendEvent::State { state, reason } => {
+                call.state = state;
+                if state == SessionState::Idle && matches!(call.phase, CallPhase::Active { .. }) {
+                    self.call = None;
+                } else if state == SessionState::Speaking {
+                    call.last_activity = Instant::now();
+                }
+                self.send_state(owner, state, reason);
+            }
+            BackendEvent::DownlinkPcm(pcm) | BackendEvent::DownlinkPcm24k(pcm) => {
+                if compute_pcm16_rms(&pcm) >= ACTIVITY_RMS_THRESHOLD {
+                    call.last_activity = Instant::now();
+                }
+                if let Some(client) = self.clients.get(&owner) {
+                    let frame =
+                        downlink_frame(pcm, native, client.accepts_downlink_24k, self.downlink_seq);
+                    if let Err(err) = client.tx.try_send(Message::Binary(frame.encode().into())) {
+                        debug!(client_id = owner, %err, "Dropping downlink to slow or closed satellite");
+                    }
+                }
+                self.downlink_seq = self.downlink_seq.wrapping_add(1);
+            }
+            BackendEvent::Earcon(name) => self.control(owner, ControlMessage::Earcon { name }),
+            BackendEvent::Error { code, message } => {
+                self.control(owner, ControlMessage::Error { code, message });
+            }
+        }
+    }
+}
+
+// Backends emit untagged events on a per-backend FIFO. Fence it after stop
+// (or failed admission) before releasing the reservation to another satellite.
+pub(super) type EventFence = mpsc::Sender<oneshot::Sender<()>>;
+
+pub(super) async fn route_backend_events(
+    shared: Arc<SharedState>,
+    kind: BackendKind,
+    mut events: mpsc::Receiver<BackendEvent>,
+    mut fences: mpsc::Receiver<oneshot::Sender<()>>,
+) {
+    loop {
+        tokio::select! {
+            fence = fences.recv() => {
+                let Some(fence) = fence else { break };
+                let mut state = shared.state.lock().await;
+                for _ in 0..events.len() {
+                    if let Ok(event) = events.try_recv() {
+                        state.route_event(kind, event);
+                    }
+                }
+                let _ = fence.send(());
+            }
+            event = events.recv() => {
+                let Some(event) = event else { break };
+                shared.state.lock().await.route_event(kind, event);
+            }
+        }
+    }
+}
+
+impl SharedState {
+    pub(super) async fn handle_trigger(
+        self: &Arc<Self>,
+        owner: u64,
+        action: TriggerAction,
+        source: String,
+        keyword: Option<String>,
+    ) {
+        let mut state = self.state.lock().await;
+        if state.shutting_down || !state.clients.contains_key(&owner) {
+            return;
+        }
+        if let Some(pending) = &state.preflight {
+            if pending.client_id == owner {
+                if action != TriggerAction::Start {
+                    state.cancel_preflight(owner);
+                }
+            } else if action != TriggerAction::Stop {
+                state.send_state(owner, SessionState::Idle, Some("bridge_busy".into()));
+            }
+            return;
+        }
+        if let Some(call) = &state.call {
+            if call.owner == owner {
+                if action != TriggerAction::Start {
+                    let id = call.id;
+                    let verb = if action == TriggerAction::Stop {
+                        "stop"
+                    } else {
+                        "toggle"
+                    };
+                    let shared = self.clone();
+                    tokio::spawn(async move {
+                        shared
+                            .stop_call(id, format!("trigger_{verb}:{source}"))
+                            .await;
+                    });
+                }
+            } else if action != TriggerAction::Stop {
+                state.send_state(owner, SessionState::Idle, Some("bridge_busy".into()));
+            }
+            return;
+        }
+        if action == TriggerAction::Stop {
+            return;
+        }
+        if self.begin_preflight(&mut state, owner, keyword.as_deref()) {
+            return;
+        }
+        let kind = self.resolve_backend(keyword.as_deref());
+        let id = state.reserve_call(owner, kind, false);
+        state.send_state(owner, SessionState::Connecting, None);
+        let shared = self.clone();
+        tokio::spawn(async move {
+            shared
+                .start_direct(id, kind, owner, &source, keyword.as_deref())
+                .await;
+        });
+    }
+
+    fn resolve_backend(&self, keyword: Option<&str>) -> BackendKind {
+        let kind = self.config.bridge.resolve_backend_for_keyword(keyword);
+        if self.backends.contains_key(&kind) {
+            kind
+        } else if self.backends.contains_key(&self.default_backend_kind) {
+            self.default_backend_kind
+        } else {
+            *self
+                .backends
+                .keys()
+                .next()
+                .expect("BridgeServer must have at least one backend")
+        }
+    }
+
+    async fn fence_backend(&self, kind: BackendKind) {
+        let (tx, rx) = oneshot::channel();
+        if self.fences[&kind].send(tx).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+
+    async fn sync_mute(&self, kind: BackendKind, muted: bool) {
+        let backend = self.backend_for_kind(kind);
+        if let Err(err) = backend.set_muted(muted).await {
+            warn!(%err, backend = backend.name(), "Failed to forward mute state");
+        }
+    }
+
+    async fn start_direct(
+        &self,
+        id: u64,
+        kind: BackendKind,
+        owner: u64,
+        source: &str,
+        keyword: Option<&str>,
+    ) {
+        let _transition = self.call_mutex.lock().await;
+        let muted = {
+            let mut state = self.state.lock().await;
+            if !state.call.as_ref().is_some_and(|call| call.id == id) {
+                return;
+            }
+            let Some(client) = state.clients.get(&owner).filter(|_| !state.shutting_down) else {
+                state.call = None;
+                return;
+            };
+            client.muted.unwrap_or(false)
+        };
+        self.sync_mute(kind, muted).await;
+        let backend = self.backend_for_kind(kind);
+        match backend.start_call().await {
+            Ok(()) => {
+                let mut state = self.state.lock().await;
+                let call = state.call.as_mut().expect("starting call stays reserved");
+                if call.state == SessionState::Idle {
+                    state.call = None;
+                } else {
+                    let now = Instant::now();
+                    call.phase = CallPhase::Active { since: now };
+                    call.last_activity = now;
+                    if call.state == SessionState::Connecting {
+                        call.state = SessionState::Listening;
+                    }
+                }
+                info!(
+                    source,
+                    keyword,
+                    backend = backend.name(),
+                    "Voice call started"
+                );
+            }
+            Err(err) => {
+                warn!(%err, source, keyword, backend = backend.name(), "Failed to start call");
+                let code = match &err {
+                    BackendError::Auth(_) => "auth_required",
+                    BackendError::Unavailable(_) => "backend_unavailable",
+                    BackendError::Runtime(_) => "backend_error",
+                };
+                self.fence_backend(kind).await;
+                let mut state = self.state.lock().await;
+                state.control(
+                    owner,
+                    ControlMessage::Error {
+                        code: code.into(),
+                        message: err.to_string(),
+                    },
+                );
+                state.send_state(owner, SessionState::Idle, Some("start_failed".into()));
+                state.call = None;
+            }
+        }
+    }
+
+    pub(super) async fn start_fallback(
+        &self,
+        keyword: Option<&str>,
+        turn: &Turn,
+    ) -> (&'static str, Option<Instant>) {
+        let _transition = self.call_mutex.lock().await;
+        let kind = self.resolve_backend(keyword);
+        let owner = {
+            let mut state = self.state.lock().await;
+            let Some(pending) = state.preflight.as_ref().filter(|p| p.is(turn)) else {
+                return ("cancelled", None);
+            };
+            let owner = pending.client_id;
+            if turn.incomplete.load(Ordering::Acquire) {
+                state.clear_preflight();
+                state.send_state(owner, SessionState::Idle, Some("capture_overflow".into()));
+                return ("overflow", Some(Instant::now()));
+            }
+            state.reserve_call(owner, kind, true);
+            owner
+        };
+        self.sync_mute(kind, false).await;
+        let backend = self.backend_for_kind(kind);
+        if let Err(err) = backend.start_call().await {
+            warn!(%err, backend = backend.name(), "Failed to start Gaoming fallback");
+            self.fence_backend(kind).await;
+            self.preflight_output(turn, PreflightOutput::Idle).await;
+            self.state.lock().await.call = None;
+            return ("admission_failed", Some(Instant::now()));
+        }
+        // Ensure the initial backend state doesn't overtake the capture or
+        // duplicate our Listening update when replay is handed off.
+        self.fence_backend(kind).await;
+        let (outcome, replay_at) = {
+            let mut state = self.state.lock().await;
+            let ready = state.preflight.as_ref().is_some_and(|p| p.is(turn));
+            let ended = state
+                .call
+                .as_ref()
+                .is_some_and(|c| c.state == SessionState::Idle);
+            if ready && !ended && !turn.incomplete.load(Ordering::Acquire) {
+                let pcm = state.preflight.take().unwrap().replay;
+                let replay_at = Instant::now();
+                // Keep capture, replay, and live uplink ordered. Muse enqueues
+                // this prefix without waiting for backend event delivery.
+                if pcm.is_empty() || backend.send_uplink_pcm(pcm).await.is_ok() {
+                    let call = state.call.as_mut().unwrap();
+                    let now = Instant::now();
+                    call.phase = CallPhase::Active { since: now };
+                    call.state = SessionState::Listening;
+                    call.last_activity = now;
+                    state.send_state(owner, SessionState::Listening, None);
+                    return ("replayed", Some(replay_at));
+                }
+                state.send_state(owner, SessionState::Idle, Some("replay_failed".into()));
+                ("replay_failed", Some(replay_at))
+            } else {
+                if ready {
+                    state.clear_preflight();
+                    let reason = (!ended).then(|| "capture_overflow".into());
+                    state.send_state(owner, SessionState::Idle, reason);
+                }
+                ("cancelled", None)
+            }
+        };
+        let reason = if outcome == "replay_failed" {
+            outcome
+        } else {
+            "preflight_cancelled"
+        };
+        self.stop_backend(kind, reason).await;
+        self.state.lock().await.call = None;
+        (outcome, replay_at)
+    }
+
+    async fn stop_backend(&self, kind: BackendKind, reason: &str) {
+        let backend = self.backend_for_kind(kind);
+        if let Err(err) = backend.stop_call(reason.into()).await {
+            warn!(%err, %reason, backend = backend.name(), "Error stopping call");
+        }
+        self.fence_backend(kind).await;
+    }
+
+    async fn stop_current(&self, id: u64, reason: String) {
+        // Publish Idle only after teardown and draining the old event queue.
+        // A satellite can retry as soon as it receives Idle.
+        let (kind, owner) = {
+            let mut state = self.state.lock().await;
+            let Some(call) = state.call.as_mut().filter(|call| call.id == id) else {
+                return;
+            };
+            call.phase = CallPhase::Stopping;
+            (call.kind, call.owner)
+        };
+        self.stop_backend(kind, &reason).await;
+        let mut state = self.state.lock().await;
+        let call = state.call.take().expect("stopping call stays reserved");
+        if call.state != SessionState::Idle {
+            state.send_state(owner, SessionState::Idle, Some(reason.clone()));
+        }
+        info!(%reason, backend = self.backend_for_kind(kind).name(), "Voice call stopped");
+    }
+
+    async fn stop_call(&self, id: u64, reason: String) {
+        let _transition = self.call_mutex.lock().await;
+        self.stop_current(id, reason).await;
+    }
+
+    pub(super) async fn watchdog(&self, idle_timeout: Duration, max_duration: Duration) {
+        let _transition = self.call_mutex.lock().await;
+        let expired = self.state.lock().await.call.as_ref().and_then(|call| {
+            let CallPhase::Active { since } = call.phase else {
+                return None;
+            };
+            if since.elapsed() >= max_duration {
+                Some((call.id, "max_call_duration"))
+            } else if call.last_activity.elapsed() >= idle_timeout {
+                Some((call.id, "idle_timeout"))
+            } else {
+                None
+            }
+        });
+        if let Some((id, reason)) = expired {
+            warn!(%reason, "Watchdog ending active call");
+            self.stop_current(id, reason.into()).await;
+        }
+    }
+
+    pub(super) async fn set_client_muted(&self, owner: u64, muted: bool) {
+        let call_id = {
+            let mut state = self.state.lock().await;
+            if let Some(client) = state.clients.get_mut(&owner) {
+                client.muted = Some(muted);
+            }
+            if muted {
+                state.cancel_preflight(owner);
+            }
+            state
+                .call
+                .as_ref()
+                .filter(|c| c.owner == owner)
+                .map(|c| c.id)
+        };
+        if let Some(id) = call_id {
+            let _transition = self.call_mutex.lock().await;
+            let kind = self
+                .state
+                .lock()
+                .await
+                .call
+                .as_ref()
+                .filter(|c| c.id == id)
+                .map(|c| c.kind);
+            if let Some(kind) = kind {
+                self.sync_mute(kind, muted).await;
+            }
+        }
+    }
+
+    pub(super) async fn uplink(&self, owner: u64, pcm: Vec<u8>) {
+        let call_id = {
+            let mut state = self.state.lock().await;
+            if state
+                .clients
+                .get(&owner)
+                .is_none_or(|c| c.muted == Some(true))
+            {
+                return;
+            }
+            if let Some(pending) = state.preflight.as_mut() {
+                if pending.client_id == owner {
+                    pending.accept(pcm);
+                }
+                return;
+            }
+            let Some(call) = state.call.as_ref().filter(|c| c.owner == owner) else {
+                return;
+            };
+            call.id
+        };
+        let _transition = self.call_mutex.lock().await;
+        let kind = {
+            let mut state = self.state.lock().await;
+            let Some(call) = state
+                .call
+                .as_mut()
+                .filter(|c| c.id == call_id && matches!(c.phase, CallPhase::Active { .. }))
+            else {
+                return;
+            };
+            if compute_pcm16_rms(&pcm) >= ACTIVITY_RMS_THRESHOLD {
+                call.last_activity = Instant::now();
+            }
+            call.kind
+        };
+        let backend = self.backend_for_kind(kind);
+        if let Err(err) = backend.send_uplink_pcm(pcm).await {
+            debug!(client_id = owner, %err, backend = backend.name(), "Failed forwarding uplink PCM");
+        }
+    }
+
+    pub(super) async fn disconnect(&self, owner: u64) {
+        let id = {
+            let mut state = self.state.lock().await;
+            state.clients.remove(&owner);
+            state.cancel_preflight(owner);
+            state
+                .call
+                .as_ref()
+                .filter(|c| c.owner == owner)
+                .map(|c| c.id)
+        };
+        if let Some(id) = id {
+            self.stop_call(id, "satellite_disconnected".into()).await;
+        }
+    }
+
+    pub(super) async fn shutdown_calls(&self) {
+        {
+            let mut state = self.state.lock().await;
+            state.shutting_down = true;
+            state.clear_preflight();
+        }
+        let _transition = self.call_mutex.lock().await;
+        let id = self.state.lock().await.call.as_ref().map(|c| c.id);
+        if let Some(id) = id {
+            self.stop_current(id, "bridge_shutdown".into()).await;
+        }
+    }
+}
