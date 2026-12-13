@@ -23,12 +23,14 @@ use crate::protocol::{
     NATIVE_MUSE_SAMPLE_RATE, PROTOCOL_VERSION, SessionState, TriggerAction, compute_pcm16_rms,
 };
 
-use super::fast_path::{FRAME_BYTES, FastRuntime, REPLAY_MAX_BYTES, SPEECH_RMS, Services, Turn};
+use super::selene_api::{
+    FRAME_BYTES, REPLAY_MAX_BYTES, SPEECH_RMS, SeleneApiRuntime, Services, Turn,
+};
 
 mod preflight;
 
 #[cfg(test)]
-mod fast_path_tests;
+mod selene_api_tests;
 
 const ACTIVITY_RMS_THRESHOLD: f64 = 150.0;
 const CLIENT_OUTBOUND_CAPACITY: usize = 256;
@@ -138,7 +140,7 @@ struct SharedState {
     tracking: Mutex<CallTracking>,
     active_client: Mutex<Option<ActiveClient>>,
     next_client_id: AtomicU64,
-    fast_path: Option<Arc<dyn Services>>,
+    selene_api: Option<Arc<dyn Services>>,
 }
 
 impl SharedState {
@@ -447,7 +449,7 @@ pub struct BridgeServer {
     token: String,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
     #[cfg(test)]
-    fast_path_override: Option<Arc<dyn Services>>,
+    selene_api_override: Option<Arc<dyn Services>>,
 }
 
 impl BridgeServer {
@@ -459,7 +461,7 @@ impl BridgeServer {
             token,
             backends,
             #[cfg(test)]
-            fast_path_override: None,
+            selene_api_override: None,
         }
     }
 
@@ -473,7 +475,7 @@ impl BridgeServer {
             token,
             backends,
             #[cfg(test)]
-            fast_path_override: None,
+            selene_api_override: None,
         }
     }
 
@@ -546,12 +548,12 @@ impl BridgeServer {
         );
 
         let default_backend_kind = self.config.bridge.backend;
-        let fast_path = if self.config.fast_path.enabled {
+        let selene_api = if self.config.selene_api.enabled {
             #[cfg(test)]
-            let override_runtime = self.fast_path_override;
+            let override_runtime = self.selene_api_override;
             #[cfg(not(test))]
             let override_runtime: Option<Arc<dyn Services>> = None;
-            override_runtime.or_else(|| FastRuntime::start(&self.config))
+            override_runtime.or_else(|| SeleneApiRuntime::start(&self.config))
         } else {
             None
         };
@@ -570,7 +572,7 @@ impl BridgeServer {
             }),
             active_client: Mutex::new(None),
             next_client_id: AtomicU64::new(1),
-            fast_path,
+            selene_api,
         });
 
         // Backend event router -> active satellite client.
@@ -745,7 +747,7 @@ async fn handle_connection(
     // Register as the single active satellite session (superseding any stale previous session).
     {
         let mut active = shared.active_client.lock().await;
-        if shared.fast_path.is_some() {
+        if shared.selene_api.is_some() {
             shared.tracking.lock().await.clear_preflight();
         }
         if let Some(prev) = active.replace(ActiveClient {
@@ -825,7 +827,7 @@ async fn handle_connection(
                     keyword,
                 }) => {
                     let source_label = format!("{source:?}").to_ascii_lowercase();
-                    if shared.fast_path.is_some()
+                    if shared.selene_api.is_some()
                         && shared
                             .begin_preflight(client_id, action, &source_label, keyword.as_deref())
                             .await
@@ -840,7 +842,7 @@ async fn handle_connection(
                     });
                 }
                 Ok(ControlMessage::Mute { muted }) => {
-                    if shared.fast_path.is_some() {
+                    if shared.selene_api.is_some() {
                         if let Some(client) = shared
                             .active_client
                             .lock()
@@ -941,7 +943,7 @@ async fn handle_connection(
         let mut active = shared.active_client.lock().await;
         if active.as_ref().is_some_and(|c| c.id == client_id) {
             active.take();
-            if shared.fast_path.is_some() {
+            if shared.selene_api.is_some() {
                 shared.tracking.lock().await.clear_preflight();
             }
             true

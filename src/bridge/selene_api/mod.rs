@@ -8,7 +8,7 @@ pub(super) use intent::parse;
 pub(super) use intent::{Intent, Phrase};
 #[cfg(test)]
 pub(super) use runtime::{AsrReply, Execution, Job};
-pub(super) use runtime::{FastRuntime, Services};
+pub(super) use runtime::{SeleneApiRuntime, Services};
 
 pub(super) const FRAME_BYTES: usize = 640;
 pub(super) const ENDPOINT_MS: u64 = 440;

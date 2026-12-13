@@ -1,6 +1,6 @@
 use super::*;
-use crate::bridge::fast_path::{AsrReply, Execution, Intent, Job, Phrase};
-use crate::config::FastPathConfig;
+use crate::bridge::selene_api::{AsrReply, Execution, Intent, Job, Phrase};
+use crate::config::SeleneApiConfig;
 use crate::protocol::TriggerSource;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
@@ -14,7 +14,7 @@ struct MockServices {
     text: Option<&'static str>,
     applies: AtomicUsize,
     checks: AtomicUsize,
-    runtime: Option<FastRuntime>,
+    runtime: Option<SeleneApiRuntime>,
 }
 
 impl MockServices {
@@ -56,7 +56,7 @@ impl Services for MockServices {
                 return runtime.execute(intent, turn).await;
             }
             let phrase = if intent.category().starts_with("ha_") {
-                use crate::bridge::fast_path::parse;
+                use crate::bridge::selene_api::parse;
                 let Some(Intent::Ha(target, ..)) = parse("turn off office light", None) else {
                     unreachable!()
                 };
@@ -157,7 +157,7 @@ impl VoiceBackend for MockMuse {
 
 async fn launch(services: Arc<MockServices>) -> (Arc<MockMuse>, SocketAddr, oneshot::Sender<()>) {
     let mut config = AppConfig::default();
-    config.fast_path.enabled = true;
+    config.selene_api.enabled = true;
     launch_config(config, services, false).await
 }
 async fn launch_config(
@@ -172,7 +172,7 @@ async fn launch_config(
         ..Default::default()
     });
     let mut bridge = BridgeServer::new(config, "local-test".into(), muse.clone());
-    bridge.fast_path_override = Some(services);
+    bridge.selene_api_override = Some(services);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel();
@@ -365,7 +365,7 @@ async fn verify_confirmation(dot: &mut Socket, expected: &[u8]) {
                 ));
                 break;
             }
-            other => panic!("unexpected fast path output {other:?}"),
+            other => panic!("unexpected Selene API output {other:?}"),
         }
     }
     assert_eq!(actual, expected);
@@ -414,15 +414,15 @@ async fn synthetic_pcm_bridge_with_real_warm_asr() {
         .with_writer(std::io::stdout)
         .try_init()
         .ok();
-    let runtime_dir = PathBuf::from(std::env::var_os("MINGDOT_TEST_RUNTIME").unwrap());
-    let config = FastPathConfig {
-        python: std::env::var_os("MINGDOT_TEST_PYTHON").unwrap().into(),
-        model_dir: std::env::var_os("MINGDOT_TEST_MODEL").unwrap().into(),
+    let runtime_dir = PathBuf::from(std::env::var_os("SELENE_API_TEST_RUNTIME").unwrap());
+    let config = SeleneApiConfig {
+        python: std::env::var_os("SELENE_API_TEST_PYTHON").unwrap().into(),
+        model_dir: std::env::var_os("SELENE_API_TEST_MODEL").unwrap().into(),
         runtime_dir: runtime_dir.clone(),
         ..Default::default()
     };
     let start = Instant::now();
-    let (runtime, _arming_dir) = FastRuntime::test_asr_and_pcm(&config).await;
+    let (runtime, _arming_dir) = SeleneApiRuntime::test_asr_and_pcm(&config).await;
     println!("worker prewarm_ms={}", start.elapsed().as_millis());
     let mut services = MockServices::new(None);
     services.runtime = Some(runtime);
@@ -446,7 +446,7 @@ async fn synthetic_pcm_bridge_with_real_warm_asr() {
         } else {
             let phrase = if matches!(kind, 0 | 3) {
                 let Some(Intent::Ha(target, ..)) =
-                    crate::bridge::fast_path::parse("turn off office light", None)
+                    crate::bridge::selene_api::parse("turn off office light", None)
                 else {
                     unreachable!()
                 };
@@ -463,7 +463,7 @@ async fn synthetic_pcm_bridge_with_real_warm_asr() {
 }
 
 #[tokio::test]
-async fn absent_and_disabled_fast_path_match_legacy_wire_bytes_without_asr() {
+async fn absent_and_disabled_selene_api_match_legacy_wire_bytes_without_asr() {
     async fn trace(config: AppConfig) -> Vec<Message> {
         let services = Arc::new(MockServices::new(Some("volume up")));
         let (muse, address, stop) = launch_config(config, services.clone(), true).await;
@@ -482,7 +482,8 @@ async fn absent_and_disabled_fast_path_match_legacy_wire_bytes_without_asr() {
         vec![connecting, listening, pcm, idle]
     }
     let absent = trace(toml::from_str("").unwrap()).await;
-    let disabled = trace(toml::from_str("[fast_path]\nenabled=false\n").unwrap()).await;
+    let disabled = trace(toml::from_str("[selene_api]\nenabled=false\n").unwrap()).await;
+    let legacy = trace(toml::from_str("[fast_path]\nenabled=false\n").unwrap()).await;
     let expected = vec![
         Message::Text(r#"{"type":"state","state":"connecting"}"#.into()),
         Message::Text(r#"{"type":"state","state":"listening"}"#.into()),
@@ -499,4 +500,5 @@ async fn absent_and_disabled_fast_path_match_legacy_wire_bytes_without_asr() {
     ];
     assert_eq!(disabled, expected);
     assert_eq!(absent, expected);
+    assert_eq!(legacy, expected);
 }

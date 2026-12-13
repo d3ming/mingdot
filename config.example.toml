@@ -119,6 +119,6 @@ satellite_binary_path = ""
 # Optional local path to prebuilt aarch64-linux-musl libsherpa-onnx-c-api.so (uploaded when set; otherwise verified on device)
 sherpa_lib_path = ""
 
-[fast_path]
-# See docs/FAST-PATH.md for private runtime provisioning and activation.
+[selene_api]
+# See docs/SELENE-API.md for private runtime provisioning and activation.
 enabled = false

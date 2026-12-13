@@ -1,6 +1,6 @@
 use super::*;
 use crate::backends::modular::UtteranceVad;
-use crate::bridge::fast_path::{CAPTURE_MS, ENDPOINT_MS, Timing, parse};
+use crate::bridge::selene_api::{CAPTURE_MS, ENDPOINT_MS, Timing, parse};
 
 impl SharedState {
     pub(super) async fn begin_preflight(
@@ -10,7 +10,7 @@ impl SharedState {
         source: &str,
         keyword: Option<&str>,
     ) -> bool {
-        let Some(services) = self.fast_path.as_ref() else {
+        let Some(services) = self.selene_api.as_ref() else {
             return false;
         };
         if action == TriggerAction::Stop {
@@ -156,7 +156,7 @@ impl SharedState {
         source: &str,
         keyword: Option<&str>,
     ) {
-        let services = self.fast_path.as_ref().expect("preflight service");
+        let services = self.selene_api.as_ref().expect("preflight service");
         let started = Instant::now();
         let mut last_speech = started;
         let mut vad = UtteranceVad::new(SPEECH_RMS, ENDPOINT_MS, 8.0, 16_000, 1);
@@ -272,7 +272,7 @@ impl SharedState {
     }
     fn record_timing(services: &Arc<dyn Services>, timing: Timing) {
         if let Ok(json) = serde_json::to_string(&timing) {
-            info!(timing = %json, "Fast path timing");
+            info!(timing = %json, "Selene API timing");
         }
         services.record(timing);
     }

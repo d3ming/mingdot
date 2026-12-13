@@ -18,7 +18,7 @@ use tokio::time::{sleep, timeout};
 use super::Turn;
 use super::intent::{Action, Intent, Phrase, Target, Volume};
 use crate::bridge::volume::{VolumeCommand, native_percent, volume_stream_command};
-use crate::config::{AppConfig, FastPathConfig};
+use crate::config::{AppConfig, SeleneApiConfig};
 
 const READ_MS: u64 = 650;
 const WRITE_MS: u64 = 1_250;
@@ -109,8 +109,8 @@ impl Worker {
     }
 }
 
-pub(in crate::bridge) struct FastRuntime {
-    cfg: FastPathConfig,
+pub(in crate::bridge) struct SeleneApiRuntime {
+    cfg: SeleneApiConfig,
     dot_host: String,
     asr: Mutex<Option<Worker>>,
     ha: Mutex<Option<Worker>>,
@@ -120,16 +120,16 @@ pub(in crate::bridge) struct FastRuntime {
     timings: Option<mpsc::Sender<super::Timing>>,
 }
 
-impl FastRuntime {
+impl SeleneApiRuntime {
     pub(in crate::bridge) fn start(config: &AppConfig) -> Option<Arc<dyn Services>> {
-        let cfg = &config.fast_path;
+        let cfg = &config.selene_api;
         if !cfg.enabled {
             return None;
         }
         let clips = match load_clips(&cfg.runtime_dir) {
             Ok(clips) => clips,
             Err(_) => {
-                tracing::warn!("Fast path disabled: confirmation PCM cache unavailable");
+                tracing::warn!("Selene API disabled: confirmation PCM cache unavailable");
                 return None;
             }
         };
@@ -143,7 +143,7 @@ impl FastRuntime {
         Some(runtime)
     }
 
-    fn new(cfg: &FastPathConfig, dot_host: &str, clips: HashMap<String, Vec<u8>>) -> Self {
+    fn new(cfg: &SeleneApiConfig, dot_host: &str, clips: HashMap<String, Vec<u8>>) -> Self {
         Self {
             cfg: cfg.clone(),
             dot_host: dot_host.to_owned(),
@@ -158,7 +158,7 @@ impl FastRuntime {
 
     #[cfg(test)]
     pub(in crate::bridge) async fn test_asr_and_pcm(
-        cfg: &FastPathConfig,
+        cfg: &SeleneApiConfig,
     ) -> (Self, tempfile::TempDir) {
         const MOCK: &str = r#"
 import json
@@ -304,7 +304,7 @@ for line in sys.stdin:
             && reply["ready"] == true
         {
             *self.asr.lock().await = Some(worker);
-            tracing::info!("Fast path offline ASR warmed");
+            tracing::info!("Selene API offline ASR warmed");
         }
     }
 
@@ -392,7 +392,7 @@ for line in sys.stdin:
     }
 }
 
-async fn supervise_asr(weak: Weak<FastRuntime>) {
+async fn supervise_asr(weak: Weak<SeleneApiRuntime>) {
     while let Some(runtime) = weak.upgrade() {
         runtime.warm_asr().await;
         drop(runtime);
@@ -400,7 +400,7 @@ async fn supervise_asr(weak: Weak<FastRuntime>) {
     }
 }
 
-async fn supervise_controls(weak: Weak<FastRuntime>) {
+async fn supervise_controls(weak: Weak<SeleneApiRuntime>) {
     while let Some(runtime) = weak.upgrade() {
         runtime.warm_ha().await;
         runtime.warm_volume().await;
@@ -409,7 +409,7 @@ async fn supervise_controls(weak: Weak<FastRuntime>) {
     }
 }
 
-impl Services for FastRuntime {
+impl Services for SeleneApiRuntime {
     fn armed(&self) -> bool {
         self.cfg.runtime_dir.join("enabled").is_file()
     }
@@ -774,11 +774,11 @@ mod tests {
     #[tokio::test]
     async fn removed_arming_file_refuses_write() {
         let dir = tempfile::tempdir().unwrap();
-        let config = FastPathConfig {
+        let config = SeleneApiConfig {
             runtime_dir: dir.path().to_owned(),
             ..Default::default()
         };
-        let runtime = FastRuntime::new(&config, "unused", HashMap::new());
+        let runtime = SeleneApiRuntime::new(&config, "unused", HashMap::new());
         let path = dir.path().join("enabled");
         std::fs::write(&path, []).unwrap();
         assert!(runtime.armed());

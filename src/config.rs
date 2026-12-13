@@ -432,7 +432,8 @@ impl Default for DeployConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub bridge: BridgeConfig,
-    pub fast_path: FastPathConfig,
+    #[serde(alias = "fast_path")]
+    pub selene_api: SeleneApiConfig,
     pub pipewire: PipeWireConfig,
     pub backends: BackendsConfig,
     pub satellite: SatelliteConfig,
@@ -443,7 +444,7 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct FastPathConfig {
+pub struct SeleneApiConfig {
     pub enabled: bool,
     /// Private runtime directory containing the arming file and versioned PCM cache.
     pub runtime_dir: PathBuf,
@@ -467,16 +468,16 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let fast = &self.fast_path;
-        if fast.enabled
-            && (!fast.runtime_dir.is_absolute()
-                || !fast.python.is_absolute()
-                || !fast.model_dir.is_absolute()
-                || fast.ha_ssh_host.trim().is_empty()
+        let selene = &self.selene_api;
+        if selene.enabled
+            && (!selene.runtime_dir.is_absolute()
+                || !selene.python.is_absolute()
+                || !selene.model_dir.is_absolute()
+                || selene.ha_ssh_host.trim().is_empty()
                 || self.backends.muse_gadget_call.thread_id.trim().is_empty())
         {
             return Err(ConfigError::Validation(
-                "enabled fast_path requires absolute runtime, Python and model paths, a configured HA SSH host, and a pinned Muse thread".into(),
+                "Selene API requires absolute runtime, Python and model paths, a configured HA SSH host, and a pinned Muse thread when enabled".into(),
             ));
         }
         if self.bridge.port == 0 {
@@ -716,5 +717,29 @@ mod tests {
         std::fs::write(&env_path, "# comment\nexport DOTDOT_TEST_TOK=\"abc-123\"\n").unwrap();
         let val = resolve_secret("DOTDOT_TEST_TOK", Some(&env_path)).unwrap();
         assert_eq!(val, "abc-123");
+    }
+    #[test]
+    fn selene_api_config_defaults_off_and_accepts_one_section_name() {
+        let parse = |raw: &str| toml::from_str::<AppConfig>(raw);
+        assert!(!parse("").unwrap().selene_api.enabled);
+        for (name, enabled) in [
+            ("selene_api", false),
+            ("fast_path", false),
+            ("selene_api", true),
+            ("fast_path", true),
+        ] {
+            let config = parse(&format!("[{name}]\nenabled = {enabled}\n")).unwrap();
+            assert_eq!(config.selene_api.enabled, enabled);
+            let canonical = toml::to_string(&config).unwrap();
+            assert!(canonical.contains("[selene_api]"));
+            assert!(!canonical.contains("[fast_path]"));
+        }
+        for raw in [
+            "[selene_api]\nenabled = false\n[fast_path]\nenabled = false\n",
+            "[fast_path]\nenabled = false\n[selene_api]\nenabled = true\n",
+        ] {
+            let error = parse(raw).unwrap_err();
+            assert!(error.message().contains("duplicate field"));
+        }
     }
 }

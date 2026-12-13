@@ -30,8 +30,8 @@ the local operator who owns the private `~/.ssh` directory. OpenSSH keeps the
 authenticated connection available for 30 seconds of reuse. If a set times out,
 read the current percentage before retrying.
 
-The optional [local voice controls](docs/FAST-PATH.md) handle a small set of
-Home Assistant and volume phrases before a Muse call. They are off by default.
+The optional [Selene API](docs/SELENE-API.md) handles a small set of
+Home Assistant and volume phrases before a Muse call. It is off by default.
 
 ## Upstream dotdot
 

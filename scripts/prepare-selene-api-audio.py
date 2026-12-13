@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the versioned Mingdot confirmation cache on a Mac, offline."""
+"""Render the versioned Selene API confirmation cache on a Mac, offline."""
 import argparse
 import os
 from pathlib import Path
@@ -69,4 +69,4 @@ with tempfile.TemporaryDirectory(dir=args.runtime_dir) as work:
             with (args.runtime_dir / f"sample-{i}.pcm").open("xb") as file:
                 file.write(pcm[:2 * end])
     cache.rename(dest)
-print(f"Prepared {len(phrases)} confirmation fragments.")
+print(f"Prepared {len(phrases)} Selene API confirmation fragments.")

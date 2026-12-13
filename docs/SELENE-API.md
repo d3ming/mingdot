@@ -1,6 +1,6 @@
-# Local voice controls
+# Selene API
 
-Mingdot can recognize a small set of spoken controls before opening a Muse
+Selene API recognizes a small set of spoken controls before Mingdot opens a Muse
 call. It is off by default. The satellite and its hardware mute keep their
 existing controls. The bridge needs a pinned Muse thread because unrecognized
 utterances still use that thread and its server admission check.
@@ -8,7 +8,13 @@ utterances still use that thread and its server admission check.
 ## Provision on the bridge
 
 On an Apple Silicon Mac, put the private runtime under
-`~/.local/share/mingdot/fast-path` and keep the directory owner-only.
+`~/.local/share/mingdot/fast-path` and keep the directory owner-only. The runtime
+directory, `enabled` arm file, and `pcm-v1` cache retain their original
+names so the provisioned Python environment, model, and audio stay usable.
+
+Mingdot accepts the old `[fast_path]` config section as an alias. Use
+`[selene_api]` for new configs. A config with both sections is rejected,
+even if they agree. The HA executor audit caller remains `mingdot-bridge`.
 
 ```sh
 umask 077
@@ -17,7 +23,7 @@ mkdir -p "$runtime"
 uv venv --python 3.13 "$runtime/venv"
 uv pip install --python "$runtime/venv/bin/python" \
   'mlx-whisper==0.4.3' 'mlx==0.32.5' 'numpy==2.5.5'
-python3 scripts/prepare-fast-path-audio.py "$runtime"
+python3 scripts/prepare-selene-api-audio.py "$runtime"
 ```
 
 Place `config.json` and `weights.safetensors` from an approved local
@@ -41,16 +47,16 @@ Set the following values in the ignored bridge config. Use real absolute paths
 and your existing SSH alias. Keep the arming file absent during provisioning.
 
 ```toml
-[fast_path]
+[selene_api]
 enabled = true
-runtime_dir = "/absolute/path/to/fast-path"
-python = "/absolute/path/to/fast-path/venv/bin/python"
-model_dir = "/absolute/path/to/fast-path/model"
+runtime_dir = "/absolute/path/to/runtime"
+python = "/absolute/path/to/runtime/venv/bin/python"
+model_dir = "/absolute/path/to/runtime/model"
 ha_ssh_host = "configured-ha-ssh-alias"
 ```
 
 At Dot Idle, restart only the existing bridge and confirm the same Dot
-reauthenticates. Wait for `Fast path offline ASR warmed` in the bridge log. An
+reauthenticates. Wait for `Selene API offline ASR warmed` in the bridge log. An
 unavailable recognizer follows the normal pinned Muse route. The bridge
 restarts failed workers with a three-second retry pause. Normal traffic uses
 Muse until the operator creates the private `enabled` file.
@@ -63,7 +69,7 @@ rm -f "$runtime/enabled" # disarm immediately without a restart
 The arming file is checked during capture and again immediately before issuing a
 write. Disarming takes effect for new work and cannot undo requests already
 dispatched. To turn the feature fully off, disarm first, restore
-`[fast_path].enabled = false`, and restart the bridge at Dot Idle.
+`[selene_api].enabled = false`, and restart the bridge at Dot Idle.
 
 Start the spoken trial with read-only phrases such as “What is the volume?”
 and “Is the office light on?” Check the spoken response and bridge timing
@@ -117,10 +123,10 @@ routing. It sends no production speech or requests.
 
 ```sh
 scratch="$(mktemp -d)"
-python3 scripts/prepare-fast-path-audio.py --test-fixtures "$scratch"
-MINGDOT_TEST_RUNTIME="$scratch" \
-MINGDOT_TEST_PYTHON="$runtime/venv/bin/python" \
-MINGDOT_TEST_MODEL="$runtime/model" \
+python3 scripts/prepare-selene-api-audio.py --test-fixtures "$scratch"
+SELENE_API_TEST_RUNTIME="$scratch" \
+SELENE_API_TEST_PYTHON="$runtime/venv/bin/python" \
+SELENE_API_TEST_MODEL="$runtime/model" \
 cargo test synthetic_pcm_bridge_with_real_warm_asr -- --ignored --nocapture
 ```
 
