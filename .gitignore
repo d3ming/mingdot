@@ -1,5 +1,9 @@
 # Local configuration, secrets, browser state, and model weights (NEVER commit)
 config.local.toml
+musegadget/
+identity.json
+pairing.json
+sdk_token
 .env
 .env.*
 !.env.example

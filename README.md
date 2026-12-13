@@ -1,4 +1,21 @@
-# dotdot
+# Mingdot
+
+Mingdot is a Muse-first fork of [dotdot](https://github.com/buddyh/dotdot).
+The [example config](config.example.toml) uses the native Muse Gadget backend
+and routes **Hey Muse** to it. The Action button also opens Muse.
+
+- Pair using the Linux/BlueZ SDK in [the Muse setup guide](docs/MUSE.md).
+  The paired state belongs on the bridge and can be transferred over SSH
+  from the Linux pairing host to the runtime host. Keep the state directory
+  at mode 0700 and its files at mode 0600.
+- Run `dotdot bridge --config config.local.toml` on the bridge. The native
+  Muse runtime needs no host audio devices. The systemd service installer
+  is Linux-specific.
+- Follow [the wake-word setup guide](docs/WAKEWORD.md) for the Nura satellite.
+  The example uses one inference thread and stores the satellite binary,
+  sherpa-onnx library and model on the root filesystem under `/var/lib/dotdot`.
+
+## Upstream dotdot
 
 [![CI](https://github.com/buddyh/dotdot/actions/workflows/ci.yml/badge.svg)](https://github.com/buddyh/dotdot/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/dotdot-bridge.svg)](https://crates.io/crates/dotdot-bridge)

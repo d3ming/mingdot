@@ -19,7 +19,7 @@ pub const GITHUB_RELEASE_CHECKSUMS_URL: &str =
 pub const KWS_MODEL_TARBALL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2";
 
 const LOCAL_MUSL_RELEASE_BIN: &str = "target/aarch64-unknown-linux-musl/release/dotdot";
-const SHERPA_REMOTE_LIB_PATH: &str = "/usr/local/lib/libsherpa-onnx-c-api.so";
+const SHERPA_LIB_NAME: &str = "libsherpa-onnx-c-api.so";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinarySource {
@@ -164,9 +164,12 @@ pub fn render_openrc_confd(config: &AppConfig) -> String {
          DOTDOT_CPUS='1-3'\n"
     );
     if config.satellite.enable_wake_word {
-        out.push_str(
-            "export LD_LIBRARY_PATH=\"/var/lib/dotdot/lib:/usr/local/lib:${LD_LIBRARY_PATH:-}\"\n",
-        );
+        let lib_dir = shell_quote(&format!("{dir}/lib"));
+        let sherpa_lib = shell_quote(&format!("{dir}/lib/{SHERPA_LIB_NAME}"));
+        out.push_str(&format!(
+            "export LD_LIBRARY_PATH={lib_dir}:\"/usr/local/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n\
+             export SHERPA_ONNX_LIB={sherpa_lib}\n"
+        ));
     }
     out
 }
@@ -211,12 +214,17 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
 
     let mut steps = Vec::new();
 
+    let lib_dir = format!("{remote_dir}/lib");
+    let lib_dir_q = shell_quote(&lib_dir);
+    let sherpa_lib = format!("{lib_dir}/{SHERPA_LIB_NAME}");
+    let sherpa_lib_q = shell_quote(&sherpa_lib);
+
     // 1. Prepare remote directories.
     steps.push(DeployStep {
         name: "prepare-dirs".to_string(),
         summary: format!("Ensure {remote_dir} and {models_dir} exist"),
         action: StepAction::RemoteShell {
-            script: format!("mkdir -p {remote_dir_q} {models_dir_q}"),
+            script: format!("mkdir -p {remote_dir_q} {models_dir_q} {lib_dir_q}"),
             plain_stdin: None,
             redacted_stdin: None,
         },
@@ -249,10 +257,10 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
         if let Some(local_lib) = resolve_sherpa_lib_path(config) {
             steps.push(DeployStep {
                 name: "upload-sherpa-lib".to_string(),
-                summary: format!("Install libsherpa-onnx-c-api.so to {SHERPA_REMOTE_LIB_PATH}"),
+                summary: format!("Install libsherpa-onnx-c-api.so to {sherpa_lib}"),
                 action: StepAction::UploadBinary {
                     source: BinarySource::LocalFile(local_lib),
-                    remote_path: SHERPA_REMOTE_LIB_PATH.to_string(),
+                    remote_path: sherpa_lib,
                     mode: "755",
                 },
             });
@@ -261,13 +269,13 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
                 name: "verify-sherpa-lib".to_string(),
                 summary: "Verify libsherpa-onnx-c-api.so is installed on Echo Dot".to_string(),
                 action: StepAction::RemoteShell {
-                    script: "if [ ! -f /var/lib/dotdot/lib/libsherpa-onnx-c-api.so ] && \
+                    script: format!("if [ ! -f {sherpa_lib_q} ] && \
+                             [ ! -f /var/lib/dotdot/lib/libsherpa-onnx-c-api.so ] && \
                              [ ! -f /usr/local/lib/libsherpa-onnx-c-api.so ] && \
                              [ ! -f /usr/lib/libsherpa-onnx-c-api.so ]; then \
                                echo 'libsherpa-onnx-c-api.so not found; set deploy.sherpa_lib_path or follow docs/WAKEWORD.md' >&2; \
                                exit 1; \
-                             fi"
-                    .to_string(),
+                             fi"),
                     plain_stdin: None,
                     redacted_stdin: None,
                 },
@@ -292,7 +300,7 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
         name: "write-config".to_string(),
         summary: format!("Write satellite-only config to {remote_cfg}"),
         action: StepAction::RemoteShell {
-            script: format!("cat > {remote_cfg_q} && chmod 644 {remote_cfg_q}"),
+            script: format!("umask 077 && cat > {remote_cfg_q} && chmod 600 {remote_cfg_q}"),
             plain_stdin: Some(sat_toml),
             redacted_stdin: None,
         },
@@ -361,7 +369,7 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
         summary: format!("Run `{remote_bin} satellite check --strict`"),
         action: StepAction::RemoteShell {
             script: format!(
-                "{remote_bin_q} satellite check --strict --config {remote_cfg_q} --dotenv {remote_env_q}"
+                ". /etc/conf.d/dotdot-satellite && {remote_bin_q} satellite check --strict --config {remote_cfg_q} --dotenv {remote_env_q}"
             ),
             plain_stdin: None,
             redacted_stdin: None,
@@ -664,6 +672,30 @@ mod tests {
         assert!(steps_ww.iter().any(|s| s.name == "verify-sherpa-lib"));
         assert!(steps_ww.iter().any(|s| s.name == "ensure-kws-model"));
         assert!(!format_dry_run_plan(&steps_ww, &cfg.deploy.ssh_host).contains(secret));
+    }
+
+    #[test]
+    fn sherpa_upload_preflight_and_service_share_the_deploy_directory() {
+        let mut cfg = AppConfig::default();
+        cfg.satellite.enable_wake_word = true;
+        cfg.deploy.remote_dir = "/srv/dotdot".to_string();
+        cfg.deploy.sherpa_lib_path = "libsherpa-onnx-c-api.so".to_string();
+
+        let steps = build_deploy_plan(&cfg, "test-token").unwrap();
+        let lib = "/srv/dotdot/lib/libsherpa-onnx-c-api.so";
+        assert!(steps.iter().any(|step| matches!(
+            &step.action,
+            StepAction::UploadBinary { remote_path, .. } if remote_path == lib
+        )));
+        let confd = render_openrc_confd(&cfg);
+        assert!(confd.contains(&format!("export SHERPA_ONNX_LIB='{lib}'")));
+        assert!(confd.contains("LD_LIBRARY_PATH='/srv/dotdot/lib':"));
+        assert!(steps.iter().any(|step| matches!(
+            &step.action,
+            StepAction::RemoteShell { script, .. }
+                if script.starts_with(". /etc/conf.d/dotdot-satellite && ")
+                    && script.contains("satellite check --strict")
+        )));
     }
 
     #[test]

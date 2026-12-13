@@ -149,9 +149,11 @@ pub fn run_satellite_check(
     }
 
     if strict
-        && rows
-            .iter()
-            .any(|(name, status, _)| REQUIRED_CHECKS.contains(name) && *status != "OK")
+        && rows.iter().any(|(name, status, _)| {
+            let required = REQUIRED_CHECKS.contains(name)
+                || (sat.enable_wake_word && matches!(*name, "wake_word" | "assistant_mic_sock"));
+            required && *status != "OK"
+        })
     {
         return Ok(1);
     }

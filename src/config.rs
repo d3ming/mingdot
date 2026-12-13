@@ -659,7 +659,14 @@ mod tests {
         let cfg = AppConfig::load(&example).expect("config.example.toml must parse cleanly");
         assert_eq!(cfg.bridge.port, 8765);
         assert_eq!(cfg.pipewire.frame_bytes(), 640);
-        assert_eq!(cfg.satellite.wake_word_phrase, "hey dot");
+        assert_eq!(cfg.satellite.wake_word_phrase, "hey muse");
+        assert!(cfg.satellite.enable_wake_word);
+        assert_eq!(cfg.satellite.wake_word_threads, 1);
+        assert_eq!(cfg.bridge.backend, BackendKind::MuseGadgetCall);
+        assert_eq!(
+            cfg.bridge.routes.get("hey_muse"),
+            Some(&BackendKind::MuseGadgetCall)
+        );
     }
 
     #[test]

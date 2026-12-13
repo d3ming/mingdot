@@ -43,7 +43,7 @@ ssh biscuit-XXXX.local "ls -lh /usr/lib/libonnxruntime.so*"
 
 If you have a prebuilt `libsherpa-onnx-c-api.so` (`v2.0.4`, linked against Alpine's `libonnxruntime.so`):
 
-1. Either set `deploy.sherpa_lib_path` in `config.local.toml` so `dotdot deploy` uploads it automatically:
+1. Either set `deploy.sherpa_lib_path` in `config.local.toml` so `dotdot deploy` uploads it to `<deploy.remote_dir>/lib`:
    ```toml
    [deploy]
    sherpa_lib_path = "/path/to/libsherpa-onnx-c-api.so"
