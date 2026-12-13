@@ -1152,6 +1152,43 @@ fn is_remote_stop(event: &serde_json::Value) -> bool {
             .is_some_and(|n| n.trim().eq_ignore_ascii_case("stop"))
 }
 
+fn admitted_voice_thread(
+    event: &serde_json::Value,
+    call_id: &str,
+    requested: &str,
+) -> Result<Option<String>, BackendError> {
+    let thread = event
+        .get("thread_id")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.trim().is_empty());
+    if !requested.is_empty() {
+        match thread {
+            None => {
+                return Err(BackendError::Unavailable(
+                    "Muse did not return a thread ID for the requested voice thread".into(),
+                ));
+            }
+            Some(thread) if thread != requested => {
+                return Err(BackendError::Unavailable(
+                    "Muse returned a different voice thread ID".into(),
+                ));
+            }
+            Some(_) => {}
+        }
+        let same_call = event.get("call_id").and_then(|value| value.as_str()) == Some(call_id);
+        let has_session = event
+            .get("session_id")
+            .and_then(|value| value.as_str())
+            .is_some_and(|value| !value.trim().is_empty());
+        if !same_call || !has_session {
+            return Err(BackendError::Unavailable(
+                "Muse returned a voice thread without matching call and session identity".into(),
+            ));
+        }
+    }
+    Ok(thread.map(str::to_owned))
+}
+
 impl VoiceBackend for MuseGadgetBackend {
     fn name(&self) -> &'static str {
         "muse-gadget-call"
@@ -1248,8 +1285,9 @@ impl VoiceBackend for MuseGadgetBackend {
                 "proactive_greeting_enabled": false,
                 "screen": false,
             });
-            if !cfg.thread_id.trim().is_empty() {
-                start_evt["thread_id"] = json!(cfg.thread_id.trim());
+            let requested_thread = cfg.thread_id.trim();
+            if !requested_thread.is_empty() {
+                start_evt["thread_id"] = json!(requested_thread);
             }
             let offer_evt = json!({
                 "type": "hatch.voice.capability.offer",
@@ -1271,16 +1309,10 @@ impl VoiceBackend for MuseGadgetBackend {
 
             // Wait for HTTP 200 response + hatch.voice.session readiness.
             let mut ndjson_buf = Vec::<u8>::new();
-            let mut admitted_thread_id: Option<String> = if cfg.thread_id.trim().is_empty() {
-                None
-            } else {
-                Some(cfg.thread_id.trim().to_string())
-            };
             let mut http_status: Option<i32> = None;
             let ready_deadline = Instant::now() + Duration::from_secs(25);
-            let mut session_ready = false;
 
-            while !session_ready {
+            let admitted_thread_id = 'admission: loop {
                 let remaining = ready_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     let _ = ws.close(None).await;
@@ -1320,7 +1352,7 @@ impl VoiceBackend for MuseGadgetBackend {
                             }
                             ServiceFramePayload::BodyChunk(chunk) => {
                                 ndjson_buf.extend_from_slice(&chunk.data);
-                                if chunk.end_body && !session_ready {
+                                if chunk.end_body {
                                     return Err(BackendError::Unavailable(
                                         "Muse /voice/realtime stream closed before readiness"
                                             .into(),
@@ -1345,13 +1377,16 @@ impl VoiceBackend for MuseGadgetBackend {
                             if let Ok(evt) = serde_json::from_str::<serde_json::Value>(trimmed) {
                                 let kind = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
                                 if kind == "hatch.voice.session" {
-                                    if let Some(tid) = evt.get("thread_id").and_then(|v| v.as_str())
-                                        && !tid.trim().is_empty()
-                                    {
-                                        admitted_thread_id = Some(tid.to_string());
+                                    if http_status != Some(200) {
+                                        return Err(BackendError::Unavailable(
+                                            "Muse voice readiness preceded HTTP admission".into(),
+                                        ));
                                     }
-                                    session_ready = true;
-                                    break;
+                                    break 'admission admitted_voice_thread(
+                                        &evt,
+                                        &call_id,
+                                        requested_thread,
+                                    )?;
                                 } else if kind == "error" {
                                     let msg = evt
                                         .pointer("/error/message")
@@ -1379,11 +1414,11 @@ impl VoiceBackend for MuseGadgetBackend {
                     }
                     _ => {}
                 }
-            }
+            };
 
             info!(
                 %call_id,
-                thread_id = admitted_thread_id.as_deref().unwrap_or(""),
+                verified_requested_thread = !requested_thread.is_empty(),
                 "Muse Gadget realtime voice call is live"
             );
 
@@ -1790,6 +1825,31 @@ mod tests {
     use super::*;
 
     const SILENCE_WINDOW: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn requested_voice_thread_requires_matching_server_admission() {
+        let mut event = json!({
+            "type": "hatch.voice.session",
+            "call_id": "call",
+            "session_id": "session",
+        });
+        assert!(admitted_voice_thread(&event, "call", "side").is_err());
+        assert_eq!(admitted_voice_thread(&event, "call", "").unwrap(), None);
+        for invalid_thread in [json!(null), json!(""), json!("main"), json!(42)] {
+            event["thread_id"] = invalid_thread;
+            assert!(admitted_voice_thread(&event, "call", "side").is_err());
+        }
+        event["thread_id"] = json!("side");
+        assert!(admitted_voice_thread(&event, "another-call", "side").is_err());
+        assert_eq!(
+            admitted_voice_thread(&event, "call", "side")
+                .unwrap()
+                .as_deref(),
+            Some("side")
+        );
+        event["session_id"] = json!("");
+        assert!(admitted_voice_thread(&event, "call", "side").is_err());
+    }
 
     fn speech_frame(level: i16) -> Vec<u8> {
         level.to_le_bytes().repeat(320)

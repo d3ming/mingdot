@@ -151,6 +151,11 @@ enable_wake_word = true
 wake_word_phrase = "hey dot, hey muse"
 ```
 
+To pin voice calls to a specific conversation, set `thread_id` in your private
+config. The bridge requires Muse's readiness event to return that exact thread
+for this call before it opens the audio path. Missing or different thread
+admission fails the call. An empty setting uses Muse's default routing.
+
 ### Verify, Restart & Deploy
 
 Run the following commands from the directory containing `config.local.toml` and `.env`. If you enabled wake words, complete the [sherpa-onnx setup](WAKEWORD.md) first. For a new installation with ChatGPT Dot enabled, run `dotdot login` once before starting the bridge.
