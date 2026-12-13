@@ -13,6 +13,7 @@ use dotdot_bridge::bridge::doctor::run_doctor;
 use dotdot_bridge::bridge::init::{InitOptions, run_init_with_options};
 use dotdot_bridge::bridge::server::BridgeServer;
 use dotdot_bridge::bridge::service::run_install_service;
+use dotdot_bridge::bridge::volume::run_volume;
 use dotdot_bridge::config::{AppConfig, BackendKind, resolve_dotenv_path};
 use dotdot_bridge::satellite::{run_satellite_check, run_satellite_daemon};
 
@@ -79,6 +80,14 @@ enum Commands {
         /// Print the deployment plan without making SSH calls.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Read or set the Echo Dot's native speaker volume over SSH.
+    Volume {
+        #[arg(long, default_value = "config.local.toml")]
+        config: PathBuf,
+        /// Set 0–100 percent. Omit to read. Prints the actual native percentage.
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
+        percent: Option<u8>,
     },
     /// Run the host Wi-Fi voice bridge server.
     Bridge {
@@ -263,6 +272,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let backends = create_backends(&cfg, dotenv_path);
             let server = BridgeServer::new_routed(cfg, token, backends);
             server.run().await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Volume { config, percent } => {
+            let cfg = AppConfig::load(&config)?;
+            println!("{}", run_volume(&cfg.deploy.ssh_host, percent).await?);
             Ok(ExitCode::SUCCESS)
         }
         Commands::InstallService {

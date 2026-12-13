@@ -15,6 +15,21 @@ and routes **Hey Muse** to it. The Action button also opens Muse.
   The example uses one inference thread and stores the satellite binary,
   sherpa-onnx library and model on the root filesystem under `/var/lib/dotdot`.
 
+### Speaker volume
+
+```sh
+dotdot volume --config config.local.toml
+dotdot volume --config config.local.toml 25
+```
+
+The command prints the applied whole percentage. Nura rounds requests to its
+30 native steps and handles its normal volume tone and ring feedback. This uses
+the existing `[deploy].ssh_host` with a known host key, Python 3 on the Dot, and
+the deployment account's existing non-interactive `sudo` for writes. Run as
+the local operator who owns the private `~/.ssh` directory. OpenSSH keeps the
+authenticated connection available for 30 seconds of reuse. If a set times out,
+read the current percentage before retrying.
+
 ## Upstream dotdot
 
 [![CI](https://github.com/buddyh/dotdot/actions/workflows/ci.yml/badge.svg)](https://github.com/buddyh/dotdot/actions/workflows/ci.yml)
