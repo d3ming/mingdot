@@ -165,6 +165,19 @@ dotdot deploy                            # pushes updated wake words to your Ech
 
 Say **"Hey Muse"** to your Echo Dot — the ring spins blue while completing the Noise XX handshake (~1s), turns solid cyan when live, and pulses blue while Muse speaks.
 
+### Silence timeout and audio
+
+`backends.muse_gadget_call.silence_timeout_sec` defaults to 20 seconds. Either side's
+speech extends the timeout. Queued Muse speech can finish playing, and silent
+audio and keepalives leave the deadline alone. Set the option to 0 to disable it.
+The bridge's existing idle and maximum-duration limits still apply.
+
+The Nura microphone runs at 16 kHz, which the bridge converts to Muse's
+24 kHz input. A current satellite accepts Muse's native 24 kHz output and
+lets PipeWire convert it to the speaker's rate. Older satellites still receive
+16 kHz. During a locally started call, the satellite keeps Nura's speaker codec
+open so conversation pauses preserve the echo-canceller reference.
+
 ---
 
 ## Troubleshooting

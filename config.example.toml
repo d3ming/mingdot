@@ -69,6 +69,8 @@ sdk_token_env = "MUSEGADGET_SDK_TOKEN"
 half_duplex = false
 speaking_rms_threshold = 300.0
 speaking_hold_ms = 350
+# Muse hangs up after this much mutual silence. Set to 0 to disable.
+silence_timeout_sec = 20
 
 [backends.modular_pipeline]
 vad_rms_threshold = 450.0

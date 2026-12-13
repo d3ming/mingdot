@@ -330,6 +330,8 @@ pub struct MuseGadgetCallConfig {
     pub half_duplex: bool,
     pub speaking_rms_threshold: f64,
     pub speaking_hold_ms: u64,
+    /// Hang up after this many seconds with neither side speaking. Zero disables it.
+    pub silence_timeout_sec: u64,
 }
 
 impl Default for MuseGadgetCallConfig {
@@ -343,6 +345,7 @@ impl Default for MuseGadgetCallConfig {
             half_duplex: false,
             speaking_rms_threshold: 300.0,
             speaking_hold_ms: 350,
+            silence_timeout_sec: 20,
         }
     }
 }

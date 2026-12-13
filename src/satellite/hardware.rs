@@ -512,6 +512,57 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Keeps Nura's codec and aligned echo reference live during a locally armed call.
+/// The DSP expires this hold after 20 seconds if the satellite exits unexpectedly.
+#[derive(Default)]
+pub struct CodecCallHold {
+    active: bool,
+}
+
+impl CodecCallHold {
+    fn send(command: &[u8]) {
+        const CONTROL: &str = "/run/biscuit-dsp/control";
+        let result = (|| {
+            let mut fifo = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(CONTROL)?;
+            if std::os::unix::fs::FileTypeExt::is_fifo(&fifo.metadata()?.file_type()) {
+                fifo.write_all(command)?;
+            }
+            Ok::<_, std::io::Error>(())
+        })();
+        if let Err(err) = result
+            && !is_ignorable_fifo_error(&err)
+        {
+            debug!(%err, "Nura codec call hold unavailable");
+        }
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        if self.active != active {
+            self.active = active;
+            if active {
+                self.refresh();
+            } else {
+                Self::send(b"call off\n");
+            }
+        }
+    }
+
+    pub fn refresh(&self) {
+        if self.active {
+            Self::send(b"call on\n");
+        }
+    }
+}
+
+impl Drop for CodecCallHold {
+    fn drop(&mut self) {
+        self.set_active(false);
+    }
+}
+
 /// Streaming raw PCM s16le speaker playback via `pw-cat` (preferred) or `pacat`.
 pub struct SpeakerPlayback {
     pipewire_runtime_dir: String,

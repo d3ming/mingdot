@@ -28,6 +28,7 @@ pub enum BackendError {
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     DownlinkPcm(Vec<u8>),
+    DownlinkPcm24k(Vec<u8>),
     State {
         state: SessionState,
         reason: Option<String>,

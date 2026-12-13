@@ -3,6 +3,7 @@ use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_SAMPLE_RATE: u32 = 16_000;
+pub const NATIVE_MUSE_SAMPLE_RATE: u32 = 24_000;
 pub const DEFAULT_CHANNELS: u16 = 1;
 pub const DEFAULT_FRAME_MS: u32 = 20;
 pub const DEFAULT_FRAME_BYTES: usize = 640; // 320 samples * 2 bytes (s16le)
@@ -10,6 +11,7 @@ pub const AUDIO_HEADER_BYTES: usize = 5;
 
 pub const FRAME_TYPE_UPLINK_PCM: u8 = 0x01;
 pub const FRAME_TYPE_DOWNLINK_PCM: u8 = 0x02;
+pub const FRAME_TYPE_DOWNLINK_PCM_24K: u8 = 0x03;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -25,6 +27,7 @@ pub enum ProtocolError {
 pub enum AudioFrameKind {
     Uplink,
     Downlink,
+    Downlink24k,
 }
 
 impl AudioFrameKind {
@@ -32,6 +35,7 @@ impl AudioFrameKind {
         match self {
             Self::Uplink => FRAME_TYPE_UPLINK_PCM,
             Self::Downlink => FRAME_TYPE_DOWNLINK_PCM,
+            Self::Downlink24k => FRAME_TYPE_DOWNLINK_PCM_24K,
         }
     }
 
@@ -39,6 +43,7 @@ impl AudioFrameKind {
         match b {
             FRAME_TYPE_UPLINK_PCM => Ok(Self::Uplink),
             FRAME_TYPE_DOWNLINK_PCM => Ok(Self::Downlink),
+            FRAME_TYPE_DOWNLINK_PCM_24K => Ok(Self::Downlink24k),
             other => Err(ProtocolError::UnknownFrameType(other)),
         }
     }
@@ -142,6 +147,8 @@ pub enum ControlMessage {
         protocol_version: u32,
         device_id: String,
         muted: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        accepts_downlink_24k: bool,
         #[serde(default)]
         audio_format: AudioFormat,
     },

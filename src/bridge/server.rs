@@ -15,11 +15,12 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tracing::{debug, info, warn};
 
+use crate::backends::muse_gadget::resample_pcm16_linear;
 use crate::backends::{BackendError, BackendEvent, VoiceBackend};
 use crate::config::{AppConfig, BackendKind};
 use crate::protocol::{
-    AudioFormat, AudioFrame, AudioFrameKind, ControlMessage, PROTOCOL_VERSION, SessionState,
-    TriggerAction, compute_pcm16_rms,
+    AudioFormat, AudioFrame, AudioFrameKind, ControlMessage, DEFAULT_SAMPLE_RATE,
+    NATIVE_MUSE_SAMPLE_RATE, PROTOCOL_VERSION, SessionState, TriggerAction, compute_pcm16_rms,
 };
 
 const ACTIVITY_RMS_THRESHOLD: f64 = 150.0;
@@ -44,6 +45,7 @@ pub fn verify_bearer_header(header_value: Option<&str>, expected_token: &str) ->
 
 struct ActiveClient {
     id: u64,
+    accepts_downlink_24k: bool,
     tx: mpsc::Sender<Message>,
 }
 
@@ -98,6 +100,21 @@ impl SharedState {
             && let Err(err) = tx.try_send(msg)
         {
             debug!(%err, "Dropping outbound frame to slow or closed satellite");
+        }
+    }
+
+    async fn send_downlink(&self, pcm: Vec<u8>, native_muse: bool, seq: u32) {
+        let target = self
+            .active_client
+            .lock()
+            .await
+            .as_ref()
+            .map(|client| (client.tx.clone(), client.accepts_downlink_24k));
+        if let Some((tx, accepts_downlink_24k)) = target {
+            let frame = downlink_frame(pcm, native_muse, accepts_downlink_24k, seq);
+            if let Err(err) = tx.try_send(Message::Binary(frame.encode().into())) {
+                debug!(%err, "Dropping downlink audio to slow or closed satellite");
+            }
         }
     }
 
@@ -249,6 +266,18 @@ impl SharedState {
     }
 }
 
+fn downlink_frame(pcm: Vec<u8>, native_muse: bool, supports_24k: bool, seq: u32) -> AudioFrame {
+    let (kind, pcm) = match (native_muse, supports_24k) {
+        (true, true) => (AudioFrameKind::Downlink24k, pcm),
+        (true, false) => (
+            AudioFrameKind::Downlink,
+            resample_pcm16_linear(&pcm, NATIVE_MUSE_SAMPLE_RATE, DEFAULT_SAMPLE_RATE),
+        ),
+        (false, _) => (AudioFrameKind::Downlink, pcm),
+    };
+    AudioFrame { kind, pcm, seq }
+}
+
 pub struct BridgeServer {
     config: AppConfig,
     token: String,
@@ -368,8 +397,9 @@ impl BridgeServer {
         let event_task = tokio::spawn(async move {
             let mut downlink_seq: u32 = 0;
             while let Some((origin_kind, ev)) = tagged_rx.recv().await {
+                let native_muse = matches!(&ev, BackendEvent::DownlinkPcm24k(_));
                 match ev {
-                    BackendEvent::DownlinkPcm(pcm) => {
+                    BackendEvent::DownlinkPcm(pcm) | BackendEvent::DownlinkPcm24k(pcm) => {
                         let is_origin_active = {
                             let tracking = event_shared.tracking.lock().await;
                             tracking.active_backend == Some(origin_kind)
@@ -380,15 +410,10 @@ impl BridgeServer {
                         if compute_pcm16_rms(&pcm) >= ACTIVITY_RMS_THRESHOLD {
                             event_shared.touch_activity().await;
                         }
-                        let frame = AudioFrame {
-                            kind: AudioFrameKind::Downlink,
-                            seq: downlink_seq,
-                            pcm,
-                        };
-                        downlink_seq = downlink_seq.wrapping_add(1);
                         event_shared
-                            .send_to_active_client(Message::Binary(frame.encode().into()))
+                            .send_downlink(pcm, native_muse, downlink_seq)
                             .await;
+                        downlink_seq = downlink_seq.wrapping_add(1);
                     }
                     BackendEvent::State { state, reason } => {
                         let should_forward = {
@@ -539,6 +564,7 @@ async fn handle_connection(
         let mut active = shared.active_client.lock().await;
         if let Some(prev) = active.replace(ActiveClient {
             id: client_id,
+            accepts_downlink_24k: false,
             tx: out_tx.clone(),
         }) {
             info!(
@@ -573,8 +599,14 @@ async fn handle_connection(
                     protocol_version,
                     device_id,
                     muted,
+                    accepts_downlink_24k,
                     ..
                 }) => {
+                    if let Some(client) = shared.active_client.lock().await.as_mut()
+                        && client.id == client_id
+                    {
+                        client.accepts_downlink_24k = accepts_downlink_24k;
+                    }
                     info!(
                         %peer_addr,
                         client_id,
@@ -806,6 +838,26 @@ mod tests {
     }
 
     #[test]
+    fn muse_downlink_preserves_24k_pcm_when_supported_and_falls_back_to_16k() {
+        let native = (0..480i16).flat_map(i16::to_le_bytes).collect::<Vec<_>>();
+        let native_frame = downlink_frame(native.clone(), true, true, 12);
+        assert_eq!(native_frame.kind, AudioFrameKind::Downlink24k);
+        assert_eq!(native_frame.pcm, native);
+        assert_eq!(
+            AudioFrame::decode(&native_frame.encode()).unwrap(),
+            native_frame
+        );
+
+        let legacy = downlink_frame(native, true, false, 13);
+        assert_eq!(legacy.kind, AudioFrameKind::Downlink);
+        assert_eq!(legacy.pcm.len(), 640);
+
+        let non_muse = downlink_frame(vec![0; 640], false, true, 14);
+        assert_eq!(non_muse.kind, AudioFrameKind::Downlink);
+        assert_eq!(non_muse.pcm.len(), 640);
+    }
+
+    #[test]
     fn bearer_verification_handles_valid_and_invalid_tokens() {
         assert!(verify_bearer_header(
             Some("Bearer super-secret"),
@@ -887,6 +939,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             device_id: "echo-test".to_string(),
             muted: false,
+            accepts_downlink_24k: false,
             audio_format: AudioFormat::default(),
         };
         ws.send(Message::Text(hello.to_json().unwrap().into()))

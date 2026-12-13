@@ -9,7 +9,7 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -20,17 +20,17 @@ use uuid::Uuid;
 
 use crate::backends::{BackendError, BackendEvent, BoxFuture, VoiceBackend};
 use crate::config::{AppConfig, resolve_optional_secret};
-use crate::protocol::{SessionState, compute_pcm16_rms};
+use crate::protocol::{NATIVE_MUSE_SAMPLE_RATE, SessionState, compute_pcm16_rms};
 
 const DEFAULT_API_BASE: &str = "https://api.muse.ai";
 const DEFAULT_NOISE_HOST: &str = "hatch.metaaivm.com";
 const NOISE_PARAMS: &str = "Noise_XX_25519_AESGCM_SHA256";
 const MAX_CHUNK_PAYLOAD: usize = 65_489;
 const MAX_NOISE_MSG: usize = 65_535;
-const MUSE_SAMPLE_RATE: u32 = 24_000;
+const MUSE_SAMPLE_RATE: u32 = NATIVE_MUSE_SAMPLE_RATE;
 const ECHO_SAMPLE_RATE: u32 = 16_000;
 const UPLINK_16K_FRAME_SAMPLES: usize = 640; // 40ms @ 16 kHz -> 960 samples @ 24 kHz
-const DOWNLINK_16K_CHUNK_BYTES: usize = 640; // 20ms @ 16 kHz
+const DOWNLINK_24K_CHUNK_BYTES: usize = 960; // 20ms @ 24 kHz
 
 // ============================================================================
 // Minimal Protobuf wire helpers matching facebookincubator/muse-gadget-sdk
@@ -950,13 +950,47 @@ fn iso8601_utc_ms(t: SystemTime) -> String {
 // Active Realtime Voice Call Session
 // ============================================================================
 
-enum CallCommand {
-    UplinkPcm(Vec<u8>),
-    Stop(String),
+struct SpeechSilence {
+    timeout: Duration,
+    last_speech: tokio::time::Instant,
+    threshold: f64,
+}
+
+impl SpeechSilence {
+    fn new(timeout: Duration, threshold: f64, now: tokio::time::Instant) -> Self {
+        Self {
+            timeout,
+            threshold,
+            last_speech: now,
+        }
+    }
+
+    fn observe_pcm(&mut self, pcm: &[u8], now: tokio::time::Instant) {
+        if self.is_speech(pcm) {
+            self.note_speech(now);
+        }
+    }
+
+    fn note_speech(&mut self, now: tokio::time::Instant) {
+        self.last_speech = now;
+    }
+
+    fn is_speech(&self, pcm: &[u8]) -> bool {
+        let rms = compute_pcm16_rms(pcm);
+        rms > 0.0 && rms >= self.threshold
+    }
+
+    fn deadline(&self, queued_speech: usize) -> Option<tokio::time::Instant> {
+        if self.timeout.is_zero() || queued_speech != 0 {
+            return None;
+        }
+        self.last_speech.checked_add(self.timeout)
+    }
 }
 
 struct ActiveCall {
-    cmd_tx: mpsc::Sender<CallCommand>,
+    uplink_tx: mpsc::Sender<Vec<u8>>,
+    stop_tx: oneshot::Sender<String>,
     task: JoinHandle<()>,
 }
 
@@ -1063,16 +1097,45 @@ async fn establish_noise_session(
     ))
 }
 
+async fn send_live_message(
+    ws: &mut (impl SinkExt<Message> + Unpin),
+    message: Message,
+) -> Result<()> {
+    match tokio::time::timeout(Duration::from_secs(2), ws.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => bail!("Muse transport write failed or timed out"),
+    }
+}
+
 fn extract_audio_pcm24k(event: &serde_json::Value) -> Option<Vec<u8>> {
     let kind = event.get("type")?.as_str()?;
     let b64 = match kind {
         "continuous_audio_video.delta" => {
-            event.get("audio_delta")?.get("audio_frames")?.as_str()?
+            let audio = event.get("audio_delta")?;
+            if let Some(format) = audio.get("format").filter(|value| !value.is_null())
+                && (!matches!(
+                    format.get("type").and_then(|kind| kind.as_str()),
+                    None | Some("" | "audio/pcm")
+                ) || format.get("rate").and_then(|rate| rate.as_u64())
+                    != Some(u64::from(MUSE_SAMPLE_RATE)))
+            {
+                return None;
+            }
+            if audio
+                .get("num_channels")
+                .is_some_and(|count| count.as_u64() != Some(1))
+            {
+                return None;
+            }
+            audio.get("audio_frames")?.as_str()?
         }
         "response.output_audio.delta" | "response.audio.delta" => event.get("delta")?.as_str()?,
         _ => return None,
     };
-    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .ok()
+        .filter(|pcm| pcm.len().is_multiple_of(2))
 }
 
 fn is_remote_stop(event: &serde_json::Value) -> bool {
@@ -1328,7 +1391,8 @@ impl VoiceBackend for MuseGadgetBackend {
                 let inner = self.inner.lock().await;
                 inner.events.clone()
             };
-            let (cmd_tx, mut cmd_rx) = mpsc::channel::<CallCommand>(128);
+            let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(128);
+            let (stop_tx, mut stop_rx) = oneshot::channel();
             let call_active_flag = Arc::clone(&self.call_active_flag);
             let muted_flag = Arc::clone(&self.muted_flag);
             let inner_ref = Arc::clone(&self.inner);
@@ -1336,6 +1400,7 @@ impl VoiceBackend for MuseGadgetBackend {
             let rms_thresh = cfg.speaking_rms_threshold;
             let hold = Duration::from_millis(cfg.speaking_hold_ms);
             let half_duplex = cfg.half_duplex;
+            let silence_timeout = Duration::from_secs(cfg.silence_timeout_sec);
 
             call_active_flag.store(true, Ordering::Release);
             if let Some(tx) = &events_tx {
@@ -1349,8 +1414,12 @@ impl VoiceBackend for MuseGadgetBackend {
 
             let task = tokio::spawn(async move {
                 let mut uplink_16k_buf = Vec::<u8>::with_capacity(UPLINK_16K_FRAME_SAMPLES * 4);
-                let mut downlink_16k_buf = Vec::<u8>::with_capacity(DOWNLINK_16K_CHUNK_BYTES * 8);
-                let mut downlink_queue = std::collections::VecDeque::<Vec<u8>>::with_capacity(256);
+                let mut downlink_24k_buf = Vec::<u8>::with_capacity(DOWNLINK_24K_CHUNK_BYTES * 8);
+                let mut downlink_queue =
+                    std::collections::VecDeque::<(Vec<u8>, bool)>::with_capacity(256);
+                let mut queued_speech = 0;
+                let mut silence =
+                    SpeechSilence::new(silence_timeout, rms_thresh, tokio::time::Instant::now());
                 const MAX_DOWNLINK_QUEUE_FRAMES: usize = 250; // 5 seconds @ 20ms
                 let mut speaking = false;
                 let mut last_loud: Option<Instant> = None;
@@ -1366,17 +1435,32 @@ impl VoiceBackend for MuseGadgetBackend {
                 playout_ticker.tick().await;
 
                 loop {
+                    let deadline = silence.deadline(queued_speech);
                     tokio::select! {
+                        stop = &mut stop_rx => {
+                            end_reason = stop.unwrap_or_else(|_| "channel_closed".to_string());
+                            break;
+                        }
+                        _ = async {
+                            match deadline {
+                                Some(at) => tokio::time::sleep_until(at).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            end_reason = "mutual_silence_timeout".to_string();
+                            break;
+                        }
                         _ = ping_ticker.tick() => {
-                            if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            if send_live_message(&mut ws, Message::Ping(Vec::new().into())).await.is_err() {
                                 break;
                             }
                         }
                         _ = playout_ticker.tick() => {
                             let now = Instant::now();
-                            if let Some(frame) = downlink_queue.pop_front() {
-                                let rms = compute_pcm16_rms(&frame);
-                                if rms >= rms_thresh {
+                            if let Some((frame, speech)) = downlink_queue.pop_front() {
+                                if speech {
+                                    queued_speech -= 1;
+                                    silence.note_speech(tokio::time::Instant::now());
                                     last_loud = Some(now);
                                     if !speaking {
                                         speaking = true;
@@ -1401,7 +1485,7 @@ impl VoiceBackend for MuseGadgetBackend {
                                     }
                                 }
                                 if let Some(tx) = &events_tx {
-                                    let _ = tx.send(BackendEvent::DownlinkPcm(frame)).await;
+                                    let _ = tx.send(BackendEvent::DownlinkPcm24k(frame)).await;
                                 }
                             } else if speaking
                                 && last_loud
@@ -1417,15 +1501,16 @@ impl VoiceBackend for MuseGadgetBackend {
                                 }
                             }
                         }
-                        cmd = cmd_rx.recv() => {
-                            match cmd {
-                                Some(CallCommand::UplinkPcm(pcm16)) => {
+                        pcm = uplink_rx.recv() => {
+                            match pcm {
+                                Some(pcm16) => {
                                     if muted_flag.load(Ordering::Acquire) || input_held {
                                         continue;
                                     }
                                     if half_duplex && speaking {
                                         continue;
                                     }
+                                    silence.observe_pcm(&pcm16, tokio::time::Instant::now());
                                     uplink_16k_buf.extend_from_slice(&pcm16);
                                     let needed = UPLINK_16K_FRAME_SAMPLES * 2;
                                     while uplink_16k_buf.len() >= needed {
@@ -1447,7 +1532,7 @@ impl VoiceBackend for MuseGadgetBackend {
                                             Ok(frames) => {
                                                 let mut ok = true;
                                                 for f in frames {
-                                                    if ws.send(Message::Binary(f.into())).await.is_err() {
+                                                    if send_live_message(&mut ws, Message::Binary(f.into())).await.is_err() {
                                                         ok = false;
                                                         break;
                                                     }
@@ -1464,10 +1549,6 @@ impl VoiceBackend for MuseGadgetBackend {
                                             }
                                         }
                                     }
-                                }
-                                Some(CallCommand::Stop(reason)) => {
-                                    end_reason = reason;
-                                    break;
                                 }
                                 None => {
                                     end_reason = "channel_closed".to_string();
@@ -1511,7 +1592,8 @@ impl VoiceBackend for MuseGadgetBackend {
                                                 } else if kind == "input_audio_buffer.speech_started" {
                                                     // Barge-in: flush queued playback audio immediately.
                                                     downlink_queue.clear();
-                                                    downlink_16k_buf.clear();
+                                                    queued_speech = 0;
+                                                    downlink_24k_buf.clear();
                                                     if speaking {
                                                         speaking = false;
                                                         if let Some(tx) = &events_tx {
@@ -1537,16 +1619,19 @@ impl VoiceBackend for MuseGadgetBackend {
                                                 if let Some(pcm24) = extract_audio_pcm24k(&evt)
                                                     && !pcm24.is_empty()
                                                 {
-                                                    let pcm16 = resample_pcm16_linear(&pcm24, MUSE_SAMPLE_RATE, ECHO_SAMPLE_RATE);
-                                                    downlink_16k_buf.extend_from_slice(&pcm16);
-                                                    while downlink_16k_buf.len() >= DOWNLINK_16K_CHUNK_BYTES {
-                                                        let chunk = downlink_16k_buf
-                                                            .drain(..DOWNLINK_16K_CHUNK_BYTES)
+                                                    downlink_24k_buf.extend_from_slice(&pcm24);
+                                                    while downlink_24k_buf.len() >= DOWNLINK_24K_CHUNK_BYTES {
+                                                        let chunk = downlink_24k_buf
+                                                            .drain(..DOWNLINK_24K_CHUNK_BYTES)
                                                             .collect::<Vec<u8>>();
-                                                        while downlink_queue.len() >= MAX_DOWNLINK_QUEUE_FRAMES {
-                                                            downlink_queue.pop_front();
+                                                        if downlink_queue.len() == MAX_DOWNLINK_QUEUE_FRAMES
+                                                            && let Some((_, dropped_speech)) = downlink_queue.pop_front()
+                                                        {
+                                                            queued_speech -= usize::from(dropped_speech);
                                                         }
-                                                        downlink_queue.push_back(chunk);
+                                                        let speech = silence.is_speech(&chunk);
+                                                        queued_speech += usize::from(speech);
+                                                        downlink_queue.push_back((chunk, speech));
                                                     }
                                                 }
                                             }
@@ -1563,7 +1648,9 @@ impl VoiceBackend for MuseGadgetBackend {
                                     }
                                 }
                                 Some(Ok(Message::Ping(p))) => {
-                                    let _ = ws.send(Message::Pong(p)).await;
+                                    if send_live_message(&mut ws, Message::Pong(p)).await.is_err() {
+                                        break;
+                                    }
                                 }
                                 Some(Ok(Message::Close(_))) | None => {
                                     break;
@@ -1578,34 +1665,39 @@ impl VoiceBackend for MuseGadgetBackend {
                     }
                 }
 
-                // Best-effort explicit POST /voice/end-call + half-close.
-                let mut end_body = json!({
-                    "call_id": call_id,
-                    "call_started_at": iso8601_utc_ms(started_at),
-                    "call_ended_at": iso8601_utc_ms(SystemTime::now()),
-                });
-                if let Some(tid) = admitted_thread_id {
-                    end_body["thread_id"] = json!(tid);
-                }
-                if let Ok((_, frames)) = noise.encrypt_http_request(
-                    "POST",
-                    "/voice/end-call",
-                    vec![Header {
-                        key: "Content-Type".to_string(),
-                        value: "application/json".to_string(),
-                    }],
-                    serde_json::to_vec(&end_body).unwrap_or_default(),
-                ) {
-                    for f in frames {
-                        let _ = ws.send(Message::Binary(f.into())).await;
+                // Automatic and manual hang-up must both reach Idle even if
+                // the socket cannot write the end-call request or close.
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut end_body = json!({
+                        "call_id": call_id,
+                        "call_started_at": iso8601_utc_ms(started_at),
+                        "call_ended_at": iso8601_utc_ms(SystemTime::now()),
+                    });
+                    if let Some(tid) = admitted_thread_id {
+                        end_body["thread_id"] = json!(tid);
                     }
-                }
-                if let Ok(frames) = noise.encrypt_body_chunk(voice_stream_id, Vec::new(), true) {
-                    for f in frames {
-                        let _ = ws.send(Message::Binary(f.into())).await;
+                    if let Ok((_, frames)) = noise.encrypt_http_request(
+                        "POST",
+                        "/voice/end-call",
+                        vec![Header {
+                            key: "Content-Type".to_string(),
+                            value: "application/json".to_string(),
+                        }],
+                        serde_json::to_vec(&end_body).unwrap_or_default(),
+                    ) {
+                        for f in frames {
+                            let _ = ws.send(Message::Binary(f.into())).await;
+                        }
                     }
-                }
-                let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
+                    if let Ok(frames) = noise.encrypt_body_chunk(voice_stream_id, Vec::new(), true)
+                    {
+                        for f in frames {
+                            let _ = ws.send(Message::Binary(f.into())).await;
+                        }
+                    }
+                    let _ = ws.close(None).await;
+                })
+                .await;
 
                 call_active_flag.store(false, Ordering::Release);
                 {
@@ -1623,7 +1715,11 @@ impl VoiceBackend for MuseGadgetBackend {
             });
 
             let mut inner = self.inner.lock().await;
-            inner.active = Some(ActiveCall { cmd_tx, task });
+            inner.active = Some(ActiveCall {
+                uplink_tx,
+                stop_tx,
+                task,
+            });
             Ok(())
         })
     }
@@ -1636,12 +1732,9 @@ impl VoiceBackend for MuseGadgetBackend {
                 (inner.active.take(), inner.events.clone())
             };
             if let Some(mut call) = active {
-                // A stalled socket can also leave the audio command queue full.
-                let shutdown = async {
-                    let _ = call.cmd_tx.send(CallCommand::Stop(reason.clone())).await;
-                    let _ = (&mut call.task).await;
-                };
-                if tokio::time::timeout(Duration::from_secs(4), shutdown)
+                // Stop has its own channel so queued microphone audio cannot delay it.
+                let _ = call.stop_tx.send(reason.clone());
+                if tokio::time::timeout(Duration::from_secs(4), &mut call.task)
                     .await
                     .is_err()
                 {
@@ -1669,10 +1762,10 @@ impl VoiceBackend for MuseGadgetBackend {
             }
             let tx = {
                 let inner = self.inner.lock().await;
-                inner.active.as_ref().map(|a| a.cmd_tx.clone())
+                inner.active.as_ref().map(|a| a.uplink_tx.clone())
             };
             if let Some(tx) = tx {
-                let _ = tx.try_send(CallCommand::UplinkPcm(pcm));
+                let _ = tx.try_send(pcm);
             }
             Ok(())
         })
@@ -1696,24 +1789,99 @@ impl VoiceBackend for MuseGadgetBackend {
 mod tests {
     use super::*;
 
+    const SILENCE_WINDOW: Duration = Duration::from_secs(20);
+
+    fn speech_frame(level: i16) -> Vec<u8> {
+        level.to_le_bytes().repeat(320)
+    }
+
+    #[test]
+    fn sustained_uplink_speech_and_downlink_speech_each_extend_the_deadline() {
+        let start = tokio::time::Instant::now();
+        let mut silence = SpeechSilence::new(SILENCE_WINDOW, 300.0, start);
+        let voiced = speech_frame(1000);
+        // A user speaking longer than the timeout keeps renewing it.
+        for second in 1..=30 {
+            let at = start + Duration::from_secs(second);
+            assert!(at < silence.deadline(0).unwrap());
+            silence.observe_pcm(&voiced, at);
+        }
+        // Queued Muse speech protects its turn, then the played audio renews it.
+        let last_user_speech = start + Duration::from_secs(30);
+        assert_eq!(silence.deadline(0), Some(last_user_speech + SILENCE_WINDOW));
+        assert_eq!(silence.deadline(1), None);
+        let last_muse_speech = start + Duration::from_secs(55);
+        silence.observe_pcm(&voiced, last_muse_speech);
+        assert_eq!(silence.deadline(0), Some(last_muse_speech + SILENCE_WINDOW));
+    }
+
+    #[test]
+    fn silent_frames_do_not_extend_the_deadline_and_new_calls_rearm() {
+        let start = tokio::time::Instant::now();
+        let mut silence = SpeechSilence::new(SILENCE_WINDOW, 300.0, start);
+        for second in 1..20 {
+            silence.observe_pcm(&speech_frame(0), start + Duration::from_secs(second));
+            silence.observe_pcm(&speech_frame(250), start + Duration::from_secs(second));
+        }
+        assert_eq!(silence.deadline(0), Some(start + SILENCE_WINDOW));
+        let next_start = start + Duration::from_secs(30);
+        let next = SpeechSilence::new(SILENCE_WINDOW, 300.0, next_start);
+        assert_eq!(next.deadline(0), Some(next_start + SILENCE_WINDOW));
+        assert_eq!(
+            SpeechSilence::new(Duration::ZERO, 300.0, next_start).deadline(0),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_reaches_the_call_even_when_its_uplink_queue_is_full() {
+        let backend = MuseGadgetBackend::new(AppConfig::default(), None);
+        let (uplink_tx, _uplink_rx) = mpsc::channel(1);
+        uplink_tx.try_send(vec![0; 640]).unwrap();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            assert_eq!(stop_rx.await.unwrap(), "manual_stop");
+        });
+        let handle = task.abort_handle();
+        backend.inner.lock().await.active = Some(ActiveCall {
+            uplink_tx,
+            stop_tx,
+            task,
+        });
+        backend.call_active_flag.store(true, Ordering::Release);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            backend.stop_call("manual_stop".into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(handle.is_finished());
+        assert!(!backend.call_active_flag.load(Ordering::Acquire));
+        assert!(backend.inner.lock().await.active.is_none());
+    }
+
     #[tokio::test]
     async fn stop_aborts_stalled_call_even_with_a_full_audio_queue() {
         let backend = MuseGadgetBackend::new(AppConfig::default(), None);
         let (events, mut rx) = mpsc::channel(1);
-        let (cmd_tx, cmd_rx) = mpsc::channel(1);
-        cmd_tx
-            .try_send(CallCommand::UplinkPcm(vec![0; 640]))
-            .unwrap();
+        let (uplink_tx, uplink_rx) = mpsc::channel(1);
+        let (stop_tx, _stop_rx) = oneshot::channel();
+        uplink_tx.try_send(vec![0; 640]).unwrap();
         let task = tokio::spawn(async move {
             // Simulate a blocked socket write while still owning the command receiver.
             std::future::pending::<()>().await;
-            drop(cmd_rx);
+            drop(uplink_rx);
         });
         let handle = task.abort_handle();
         {
             let mut inner = backend.inner.lock().await;
             inner.events = Some(events);
-            inner.active = Some(ActiveCall { cmd_tx, task });
+            inner.active = Some(ActiveCall {
+                uplink_tx,
+                stop_tx,
+                task,
+            });
         }
         backend.call_active_flag.store(true, Ordering::Release);
         tokio::time::timeout(Duration::from_secs(6), backend.stop_call("button".into()))
@@ -1833,6 +2001,12 @@ mod tests {
             "audio_delta": {"audio_frames": b64, "format": {"type": "audio/pcm", "rate": 24000}}
         });
         assert_eq!(extract_audio_pcm24k(&continuous).unwrap(), vec![1, 2, 3, 4]);
+        let mut wrong_rate = continuous.clone();
+        wrong_rate["audio_delta"]["format"]["rate"] = json!(16000);
+        assert!(extract_audio_pcm24k(&wrong_rate).is_none());
+        let mut stereo = continuous;
+        stereo["audio_delta"]["num_channels"] = json!(2);
+        assert!(extract_audio_pcm24k(&stereo).is_none());
 
         let stop = json!({
             "type": "conversation.item.added",

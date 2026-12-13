@@ -16,11 +16,11 @@ use tracing::{debug, info, warn};
 
 use crate::config::AppConfig;
 use crate::protocol::{
-    AudioFormat, AudioFrame, AudioFrameKind, ControlMessage, DEFAULT_FRAME_BYTES, PROTOCOL_VERSION,
-    SessionState, TriggerAction, TriggerSource,
+    AudioFormat, AudioFrame, AudioFrameKind, ControlMessage, DEFAULT_FRAME_BYTES,
+    NATIVE_MUSE_SAMPLE_RATE, PROTOCOL_VERSION, SessionState, TriggerAction, TriggerSource,
 };
 use crate::satellite::hardware::{
-    ActionButtonWatcher, EarconPlayer, MuteWatcher, RingController, SpeakerPlayback,
+    ActionButtonWatcher, CodecCallHold, EarconPlayer, MuteWatcher, RingController, SpeakerPlayback,
 };
 use crate::satellite::jitter::{AudioJitterBuffer, DEFAULT_MAX_FRAMES, DEFAULT_PREFILL_FRAMES};
 use crate::satellite::wakeword::start_wake_word_worker;
@@ -37,7 +37,7 @@ const LOCAL_TRIGGER_ARM_WINDOW: Duration = Duration::from_secs(30);
 const LOCAL_MAX_CALL_DURATION: Duration = Duration::from_secs(1800);
 
 enum PlaybackCommand {
-    Pcm(Vec<u8>),
+    Pcm(Vec<u8>, u32),
     Stop,
 }
 
@@ -206,6 +206,7 @@ impl SatelliteDaemon {
             protocol_version: PROTOCOL_VERSION,
             device_id: sat.device_id.clone(),
             muted: is_muted.load(Ordering::Acquire),
+            accepts_downlink_24k: true,
             audio_format: AudioFormat {
                 encoding: "pcm_s16le".to_string(),
                 sample_rate: self.config.pipewire.sample_rate,
@@ -218,6 +219,9 @@ impl SatelliteDaemon {
         let mut session_state = SessionState::Idle;
         let mut local_trigger_armed_until: Option<Instant> = None;
         let mut local_call_started_at: Option<Instant> = None;
+        let mut codec_hold = CodecCallHold::default();
+        let mut codec_refresh = tokio::time::interval(Duration::from_secs(5));
+        codec_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut uplink_task: Option<JoinHandle<()>> = None;
         let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(64);
         let mut uplink_seq: u32 = 0;
@@ -236,6 +240,7 @@ impl SatelliteDaemon {
                         break Ok(());
                     }
                 }
+                _ = codec_refresh.tick() => codec_hold.refresh(),
                 _ = ping_ticker.tick() => {
                     if last_rx_at.elapsed() >= READ_LIVENESS_TIMEOUT {
                         bail!("bridge connection timed out (no frames received for {}s)", READ_LIVENESS_TIMEOUT.as_secs());
@@ -246,6 +251,7 @@ impl SatelliteDaemon {
                         warn!("Local maximum call duration reached; stopping uplink and sending stop trigger");
                         local_call_started_at = None;
                         local_trigger_armed_until = None;
+                        codec_hold.set_active(false);
                         stop_uplink_capture(&mut uplink_task);
                         let stop = ControlMessage::Trigger {
                             action: TriggerAction::Stop,
@@ -370,6 +376,7 @@ impl SatelliteDaemon {
                                         frame_bytes,
                                         &uplink_tx,
                                     );
+                                    codec_hold.set_active(local_call_started_at.is_some());
                                 }
                                 Ok(ControlMessage::State { state, reason }) => {
                                     update_session_state(
@@ -387,6 +394,7 @@ impl SatelliteDaemon {
                                         frame_bytes,
                                         &uplink_tx,
                                     );
+                                    codec_hold.set_active(local_call_started_at.is_some());
                                 }
                                 Ok(ControlMessage::Earcon { name }) => {
                                     earcon.play(&name);
@@ -415,10 +423,14 @@ impl SatelliteDaemon {
                                 continue;
                             }
                             match AudioFrame::decode(&bytes) {
-                                Ok(frame) if frame.kind == AudioFrameKind::Downlink => {
-                                    let _ = playback_tx.try_send(PlaybackCommand::Pcm(frame.pcm));
+                                Ok(frame) => {
+                                    let rate = match frame.kind {
+                                        AudioFrameKind::Downlink => self.config.pipewire.sample_rate,
+                                        AudioFrameKind::Downlink24k => NATIVE_MUSE_SAMPLE_RATE,
+                                        AudioFrameKind::Uplink => continue,
+                                    };
+                                    let _ = playback_tx.try_send(PlaybackCommand::Pcm(frame.pcm, rate));
                                 }
-                                Ok(_) => {}
                                 Err(err) => {
                                     debug!(%err, "Ignoring invalid binary frame");
                                 }
@@ -509,7 +521,8 @@ fn spawn_playback_task(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut speaker = SpeakerPlayback::new(pipewire_runtime_dir, sample_rate, channels);
+        let mut current_rate = sample_rate;
+        let mut speaker = SpeakerPlayback::new(&pipewire_runtime_dir, sample_rate, channels);
         let mut jitter = AudioJitterBuffer::new(DEFAULT_PREFILL_FRAMES, DEFAULT_MAX_FRAMES);
         // After prefilling on stream start (or after an idle gap > 250ms), drain
         // frames directly into pw-cat so PipeWire's own hardware clock paces
@@ -559,7 +572,14 @@ fn spawn_playback_task(
 
             if let Some(cmd) = cmd {
                 match cmd {
-                    PlaybackCommand::Pcm(pcm) => {
+                    PlaybackCommand::Pcm(pcm, rate) => {
+                        if current_rate != rate {
+                            speaker.stop().await;
+                            speaker = SpeakerPlayback::new(&pipewire_runtime_dir, rate, channels);
+                            current_rate = rate;
+                            streaming = false;
+                            jitter.clear();
+                        }
                         if streaming && last_write.elapsed() >= IDLE_REARM_GAP {
                             streaming = false;
                             jitter.clear();
