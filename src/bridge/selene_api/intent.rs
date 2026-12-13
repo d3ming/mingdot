@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+use super::bedroom::{self, Bedroom, Reply};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::bridge) enum Target {
     Kitchen,
@@ -73,22 +75,29 @@ pub(in crate::bridge) enum Volume {
     Set(u8),
     Step(i8),
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub(in crate::bridge) enum Intent {
     Ha(Target, Action, Option<u8>),
     Volume(Volume),
+    Bedroom(Bedroom),
 }
 
 impl Intent {
-    pub(in crate::bridge) fn category(self) -> &'static str {
+    pub(in crate::bridge) fn category(&self) -> &'static str {
         match self {
             Self::Ha(_, Action::ReadState, _) => "ha_read",
             Self::Ha(..) => "ha_write",
             Self::Volume(Volume::Read) => "volume_read",
             Self::Volume(_) => "volume_write",
+            Self::Bedroom(Bedroom::Announce(_)) => "bedroom_announce",
+            Self::Bedroom(Bedroom::Read(_)) => "bedroom_read",
+            Self::Bedroom(_) => "bedroom_write",
         }
     }
-    pub(in crate::bridge) fn writes(self) -> bool {
+    pub(in crate::bridge) fn writes(&self) -> bool {
+        if let Self::Bedroom(intent) = self {
+            return intent.writes();
+        }
         matches!(
             self,
             Self::Ha(
@@ -98,9 +107,15 @@ impl Intent {
             ) | Self::Volume(Volume::Set(_) | Volume::Step(_))
         )
     }
+    pub(in crate::bridge) fn announcement_chars(&self) -> Option<usize> {
+        match self {
+            Self::Bedroom(intent) => intent.announcement_chars(),
+            _ => None,
+        }
+    }
 }
 
-fn percent(words: &str) -> Option<u8> {
+pub(super) fn percent(words: &str) -> Option<u8> {
     let digits = words
         .strip_suffix(" percent")
         .or_else(|| words.strip_suffix('%'))?;
@@ -111,6 +126,9 @@ fn percent(words: &str) -> Option<u8> {
 }
 
 pub(in crate::bridge) fn parse(raw: &str, wake: Option<&str>) -> Option<Intent> {
+    if let Some(intent) = bedroom::parse_announcement(raw, wake) {
+        return Some(Intent::Bedroom(intent));
+    }
     if !raw.is_ascii() || raw.len() > 160 {
         return None;
     }
@@ -128,6 +146,9 @@ pub(in crate::bridge) fn parse(raw: &str, wake: Option<&str>) -> Option<Intent> 
         {
             text = rest.trim_start();
         }
+    }
+    if let Some(intent) = bedroom::parse(text) {
+        return Some(Intent::Bedroom(intent));
     }
     match text {
         "volume up" => return Some(Intent::Volume(Volume::Step(1))),
@@ -195,6 +216,9 @@ pub(in crate::bridge) enum Phrase {
     Ha(Target, &'static str),
     Brightness(Target, u8),
     Volume(u8),
+    Bedroom(Reply),
+    BedroomUncertain(Reply),
+    Silent,
     Failure,
     Partial,
 }
@@ -209,6 +233,13 @@ impl Phrase {
                 "percent".into(),
             ],
             Self::Volume(n) => vec!["volume".into(), n.to_string(), "percent".into()],
+            Self::Bedroom(reply) => reply.clips(),
+            Self::BedroomUncertain(reply) => {
+                let mut clips = vec!["failure".into()];
+                clips.extend(reply.clips());
+                clips
+            }
+            Self::Silent => Vec::new(),
             Self::Failure => vec!["failure".into()],
             Self::Partial => vec!["partial".into()],
         }

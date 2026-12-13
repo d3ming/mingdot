@@ -1,8 +1,11 @@
+mod bedroom;
 mod intent;
 mod runtime;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(test)]
+pub(super) use bedroom::Reply as BedroomReply;
 pub(super) use intent::parse;
 #[cfg(test)]
 pub(super) use intent::{Intent, Phrase};
@@ -52,6 +55,8 @@ impl Turn {
 pub(super) struct Timing {
     pub category: &'static str,
     pub outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub announcement_chars: Option<usize>,
     pub endpoint_us: u64,
     pub asr_us: u64,
     pub parse_us: u64,

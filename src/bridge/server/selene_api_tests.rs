@@ -1,5 +1,5 @@
 use super::*;
-use crate::bridge::selene_api::{AsrReply, Execution, Intent, Job, Phrase};
+use crate::bridge::selene_api::{AsrReply, BedroomReply, Execution, Intent, Job, Phrase};
 use crate::config::SeleneApiConfig;
 use crate::protocol::TriggerSource;
 use std::path::PathBuf;
@@ -55,7 +55,9 @@ impl Services for MockServices {
             if let Some(runtime) = &self.runtime {
                 return runtime.execute(intent, turn).await;
             }
-            let phrase = if intent.category().starts_with("ha_") {
+            let phrase = if intent.category() == "bedroom_announce" {
+                Phrase::Silent
+            } else if intent.category().starts_with("ha_") {
                 use crate::bridge::selene_api::parse;
                 let Some(Intent::Ha(target, ..)) = parse("turn off office light", None) else {
                     unreachable!()
@@ -73,6 +75,9 @@ impl Services for MockServices {
         })
     }
     fn confirmation(&self, phrase: Phrase) -> Vec<u8> {
+        if phrase == Phrase::Silent {
+            return Vec::new();
+        }
         self.runtime.as_ref().map_or_else(
             || vec![17; FRAME_BYTES * 8],
             |runtime| runtime.confirmation(phrase),
@@ -429,8 +434,8 @@ async fn synthetic_pcm_bridge_with_real_warm_asr() {
     let services = Arc::new(services);
     let (muse, address, stop) = launch(services.clone()).await;
     let mut dot = client(address).await;
-    for i in 0..20 {
-        let kind = i % 5;
+    for i in 0..28 {
+        let kind = i % 7;
         let input = std::fs::read(runtime_dir.join(format!("sample-{kind}.pcm"))).unwrap();
         trigger(&mut dot, TriggerAction::Start).await;
         state(&mut dot, SessionState::Connecting).await;
@@ -444,7 +449,11 @@ async fn synthetic_pcm_bridge_with_real_warm_asr() {
             trigger(&mut dot, TriggerAction::Stop).await;
             state(&mut dot, SessionState::Idle).await;
         } else {
-            let phrase = if matches!(kind, 0 | 3) {
+            let phrase = if kind == 5 {
+                Phrase::Bedroom(BedroomReply::Volume(30))
+            } else if kind == 6 {
+                Phrase::Bedroom(BedroomReply::Clip("bedroom_paused"))
+            } else if matches!(kind, 0 | 3) {
                 let Some(Intent::Ha(target, ..)) =
                     crate::bridge::selene_api::parse("turn off office light", None)
                 else {
@@ -458,7 +467,7 @@ async fn synthetic_pcm_bridge_with_real_warm_asr() {
         }
     }
     assert_eq!(muse.starts.load(Ordering::Relaxed), 4);
-    assert_eq!(services.applies.load(Ordering::Relaxed), 16);
+    assert_eq!(services.applies.load(Ordering::Relaxed), 24);
     stop.send(()).unwrap();
 }
 
@@ -501,4 +510,18 @@ async fn absent_and_disabled_selene_api_match_legacy_wire_bytes_without_asr() {
     assert_eq!(disabled, expected);
     assert_eq!(absent, expected);
     assert_eq!(legacy, expected);
+}
+
+#[tokio::test]
+async fn accepted_bedroom_announcement_emits_idle_without_speaking_or_muse() {
+    let services = Arc::new(MockServices::new(Some("announce upstairs Dinner is ready")));
+    let (muse, address, stop) = launch(services.clone()).await;
+    let mut dot = client(address).await;
+    trigger(&mut dot, TriggerAction::Start).await;
+    state(&mut dot, SessionState::Connecting).await;
+    paced_pcm(&mut dot, &2000i16.to_le_bytes().repeat(320)).await;
+    state(&mut dot, SessionState::Idle).await;
+    assert_eq!(services.applies.load(Ordering::Relaxed), 1);
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 0);
+    stop.send(()).unwrap();
 }

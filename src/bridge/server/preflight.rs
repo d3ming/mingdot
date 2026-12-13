@@ -203,12 +203,35 @@ impl SharedState {
         });
         let parsed = parse_start.elapsed();
         if let Some(intent) = intent.filter(|_| services.armed() && turn.may_dispatch()) {
+            let category = intent.category();
+            let announcement_chars = intent.announcement_chars();
             let execution = services.execute(intent, turn.clone()).await;
             if !turn.active() {
                 return;
             }
             let compose = Instant::now();
             let pcm = services.confirmation(execution.phrase);
+            if pcm.is_empty() {
+                if self.preflight_output(&turn, PreflightOutput::Idle).await {
+                    Self::record_timing(
+                        services,
+                        Timing {
+                            category,
+                            outcome: execution.result,
+                            announcement_chars,
+                            endpoint_us: endpoint.as_micros() as u64,
+                            asr_us: asr.as_micros() as u64,
+                            parse_us: parsed.as_micros() as u64,
+                            reply_us: Some(execution.reply.as_micros() as u64),
+                            verified_us: Some(execution.verified.as_micros() as u64),
+                            confirmation_us: None,
+                            end_to_queue_us: None,
+                            end_to_replay_us: None,
+                        },
+                    );
+                }
+                return;
+            }
             if !self
                 .preflight_output(&turn, PreflightOutput::Speaking)
                 .await
@@ -230,7 +253,8 @@ impl SharedState {
                     Self::record_timing(
                         services,
                         Timing {
-                            category: intent.category(),
+                            category,
+                            announcement_chars,
                             outcome: execution.result,
                             endpoint_us: endpoint.as_micros() as u64,
                             asr_us: asr.as_micros() as u64,
@@ -255,6 +279,7 @@ impl SharedState {
                     Timing {
                         category: "fallback",
                         outcome: fallback,
+                        announcement_chars: None,
                         endpoint_us: endpoint.as_micros() as u64,
                         asr_us: asr.as_micros() as u64,
                         parse_us: parsed.as_micros() as u64,

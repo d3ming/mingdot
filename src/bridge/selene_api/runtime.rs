@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::time::{sleep, timeout};
 
 use super::Turn;
+use super::bedroom::{self, Bedroom, Outcome, Reply};
 use super::intent::{Action, Intent, Phrase, Target, Volume};
 use crate::bridge::volume::{VolumeCommand, native_percent, volume_stream_command};
 use crate::config::{AppConfig, SeleneApiConfig};
@@ -169,10 +170,19 @@ for line in sys.stdin:
     if "request" in frame:
         req = frame["request"]
         assert req["requested_by"] == "mingdot-bridge"
-        assert req["target"] == "Office Light"
-        assert bool(frame.get("write")) == (req["action"] == "turn_off")
+        if req["target"] == "Bedroom Home X":
+            assert "api_version" not in req
+            assert req["action"] in ("read_state", "media_pause")
+            assert bool(frame.get("write")) == (req["action"] == "media_pause")
+            after = {"state":"paused","volume_pct":30,"media_title":"private test metadata"}
+        else:
+            assert req["target"] == "Office Light"
+            assert bool(frame.get("write")) == (req["action"] == "turn_off")
+            after = {"state":"off"}
         response = {"request_id":req["request_id"],"target":req["target"],"status":"done",
-                    "entities":[{"entity_id":"mock.light","status":"done","after":{"state":"off"}}]}
+                    "entities":[{"entity_id":"mock.device","status":"done","after":after}]}
+        if req["target"] == "Bedroom Home X":
+            response.update(api_version=1, before="playing", after="paused")
     else:
         assert frame in ({"action":"read"}, {"action":"set","value":21})
         response = {"percent":20}
@@ -194,16 +204,44 @@ for line in sys.stdin:
     }
 
     async fn request_ha(&self, intent: Intent, turn: Option<&Turn>) -> Option<HaResponse> {
+        let writing = intent.writes();
         let Intent::Ha(target, action, brightness) = intent else {
             return None;
         };
+        self.request_executor(
+            target.name(),
+            action,
+            brightness.map(|n| json!({"brightness_pct":n})),
+            writing,
+            turn,
+        )
+        .await
+    }
+
+    async fn request_bedroom(
+        &self,
+        intent: &Bedroom,
+        turn: Option<&Turn>,
+    ) -> Option<bedroom::Response> {
+        let (action, params) = intent.wire();
+        self.request_executor(bedroom::TARGET, action, params, intent.writes(), turn)
+            .await
+    }
+
+    async fn request_executor<R: DeserializeOwned>(
+        &self,
+        target: &str,
+        action: impl Serialize,
+        params: Option<Value>,
+        writing: bool,
+        turn: Option<&Turn>,
+    ) -> Option<R> {
         let id = uuid::Uuid::new_v4().to_string();
-        let mut req = json!({"request_id":id,"target":target.name(),"action":action,"requested_by":"mingdot-bridge"});
-        if let Some(n) = brightness {
-            req["params"] = json!({"brightness_pct": n});
+        let mut req = json!({"request_id":id,"target":target,"action":action,"requested_by":"mingdot-bridge"});
+        if let Some(params) = params {
+            req["params"] = params;
         }
         let mut frame = json!({"request":req});
-        let writing = intent.writes();
         if writing {
             frame["write"] = json!(true);
         }
@@ -220,8 +258,8 @@ for line in sys.stdin:
         let parsed = response
             .ok()
             .and_then(Result::ok)
-            .and_then(|response| serde_json::from_value::<HaResponse>(response).ok())
-            .filter(|response| response.request_id == id && response.target == target.name());
+            .filter(|response| response["request_id"] == id && response["target"] == target)
+            .and_then(|response| serde_json::from_value(response).ok());
         if parsed.is_none() {
             slot.take();
         }
@@ -365,6 +403,30 @@ for line in sys.stdin:
         })
     }
 
+    async fn bedroom_execution(&self, intent: &Bedroom, turn: &Turn, start: Instant) -> Execution {
+        let response = self.request_bedroom(intent, Some(turn)).await;
+        let replied = start.elapsed();
+        let outcome = bedroom::result(intent, response, || async {
+            self.request_bedroom(&Bedroom::Read(bedroom::Question::Playback), None)
+                .await
+        })
+        .await;
+        let (phrase, result) = match outcome {
+            Outcome::Confirmed(reply) => (Phrase::Bedroom(reply), "verified"),
+            Outcome::Uncertain(Some(reply)) => {
+                (Phrase::BedroomUncertain(reply), "uncertain_state_reported")
+            }
+            Outcome::Uncertain(None) => (Phrase::Failure, "uncertain"),
+            Outcome::AnnouncementAccepted => (Phrase::Silent, "announcement_accepted"),
+            Outcome::AnnounceUnavailable => (
+                Phrase::Bedroom(Reply::Clip("bedroom_announcement_unavailable")),
+                "announcement_unavailable",
+            ),
+            Outcome::Failed => (Phrase::Failure, "failed"),
+        };
+        Execution::new(start, replied, phrase, result)
+    }
+
     async fn ha_execution(
         &self,
         target: Target,
@@ -452,6 +514,7 @@ impl Services for SeleneApiRuntime {
                 Intent::Ha(target, action, n) => {
                     self.ha_execution(target, action, n, &turn, start).await
                 }
+                Intent::Bedroom(intent) => self.bedroom_execution(&intent, &turn, start).await,
                 Intent::Volume(action) => {
                     if !self.armed() || !turn.may_dispatch() {
                         return Execution::new(start, Duration::ZERO, Phrase::Failure, "cancelled");
@@ -526,7 +589,7 @@ async fn log_timings(directory: PathBuf, mut rx: mpsc::Receiver<super::Timing>) 
 }
 
 fn load_clips(root: &Path) -> Result<HashMap<String, Vec<u8>>> {
-    let root: PathBuf = root.join("pcm-v1");
+    let root: PathBuf = root.join("pcm-v2");
     let names = Target::ALL
         .map(Target::clip)
         .into_iter()
@@ -540,6 +603,7 @@ fn load_clips(root: &Path) -> Result<HashMap<String, Vec<u8>>> {
             "failure",
             "partial",
         ])
+        .chain(bedroom::CLIPS.iter().copied())
         .map(str::to_owned)
         .chain((0..=100).map(|n| n.to_string()));
     names
@@ -557,8 +621,6 @@ fn load_clips(root: &Path) -> Result<HashMap<String, Vec<u8>>> {
 
 #[derive(Deserialize)]
 struct HaResponse {
-    request_id: String,
-    target: String,
     status: String,
     #[serde(default)]
     entities: Vec<HaEntity>,
@@ -697,6 +759,90 @@ async fn ha_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bedroom_requests_use_the_v1_executor_contract_without_reissuing() {
+        const MOCK: &str = r#"
+import json
+import sys
+from itertools import zip_longest
+
+expected = [
+    ("read_state",None), ("set_volume",{"volume_pct":30}),
+    ("volume_up",None), ("volume_down",None),
+    ("media_pause",None), ("media_play",None), ("media_stop",None),
+    ("set_mute",{"muted":True}), ("set_mute",{"muted":False}),
+    ("announce",{"text":"Dinner at Seven"}), ("media_play",None), ("read_state",None),
+    ("read_state",None),
+]
+for i, (line, want) in enumerate(zip_longest(sys.stdin, expected)):
+    assert line and want, "unexpected number of requests"
+    frame = json.loads(line)
+    req = frame["request"]
+    action, params = want
+    writing = action != "read_state"
+    assert req["target"] == "Bedroom Home X" and req["requested_by"] == "mingdot-bridge"
+    assert req["action"] == action and req.get("params") == params and "api_version" not in req
+    assert bool(frame.get("write")) == writing
+    if params is None:
+        assert "params" not in req
+    status = "accepted" if action == "announce" else "unverified" if i == 10 else "done"
+    answer = {"api_version":1,"request_id":req["request_id"],"target":req["target"],"status":status,
+              "before":"summary","after":"summary",
+              "entities":[{"entity_id":"mock.bedroom","status":status,"after":{"state":"playing","volume_pct":30}}]}
+    if i == 12:
+        answer["request_id"] = "mismatched-id"
+    print(json.dumps(answer), flush=True)
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("enabled"), []).unwrap();
+        let config = SeleneApiConfig {
+            runtime_dir: dir.path().to_owned(),
+            ..Default::default()
+        };
+        let runtime = SeleneApiRuntime::new(&config, "", HashMap::new());
+        let mut cmd = Command::new("python3");
+        cmd.args(["-I", "-u", "-c", MOCK]);
+        *runtime.ha.lock().await = Worker::spawn(cmd).ok();
+        let parse = |words| match super::super::parse(words, None) {
+            Some(Intent::Bedroom(intent)) => intent,
+            _ => panic!("invalid fixture"),
+        };
+        let turn = Turn::default();
+        for words in [
+            "what is the bedroom speaker volume",
+            "set bedroom speaker volume to 30%",
+            "bedroom speaker volume up",
+            "bedroom speaker volume down",
+            "pause bedroom speaker",
+            "play bedroom speaker",
+            "stop bedroom speaker",
+            "mute bedroom speaker",
+            "unmute bedroom speaker",
+            "announce upstairs Dinner at Seven",
+        ] {
+            assert!(
+                runtime
+                    .request_bedroom(&parse(words), Some(&turn))
+                    .await
+                    .is_some()
+            );
+        }
+        let result = runtime
+            .bedroom_execution(&parse("play bedroom speaker"), &turn, Instant::now())
+            .await;
+        assert_eq!(result.result, "uncertain_state_reported");
+        assert_eq!(
+            result.phrase,
+            Phrase::BedroomUncertain(Reply::Clip("bedroom_playing"))
+        );
+        assert!(
+            runtime
+                .request_bedroom(&parse("what's playing upstairs"), Some(&turn))
+                .await
+                .is_none()
+        );
+    }
 
     fn group(status: &str, rows: [(&str, &str); 2]) -> HaResponse {
         serde_json::from_value(json!({
