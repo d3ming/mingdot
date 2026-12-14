@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::VecDeque;
 use tokio::sync::oneshot;
 pub(super) mod device_control;
 use device_control::{EnrolledDevice, PendingVolume, VoiceOrigin};
@@ -13,7 +14,21 @@ pub(super) struct Satellite {
     pub(super) reply_interrupt: bool,
     pub(super) device_volume: bool,
     pub(super) enrollment: Option<EnrolledDevice>,
+    // Ends this socket's connection task: a newer Hello superseded it, or it
+    // could not take a terminal Idle.
+    pub(super) close: Arc<Notify>,
 }
+
+// Outbound slots that bulk audio may not use, so control frames, and above all
+// a terminal Idle, still fit when a slow satellite lets its queue fill.
+pub(super) const CONTROL_RESERVE: usize = 32;
+
+// Uplink buffered while the backend call is still starting: 2.4 s of 20 ms
+// frames. It stays under Muse's 128-frame uplink queue, which drops on full,
+// so one flush cannot overflow it. Satellites stream continuously, so the
+// buffer fills with time rather than speech; a slow connect keeps the newest
+// audio (contiguous with live uplink) and logs how much it dropped.
+pub(super) const PREROLL_MAX_FRAMES: usize = 120;
 
 const ECHO_SHOW_UPLINK_GAIN: f32 = 8.0; // +18 dB to match TECHO5's +21 dB Assist leveling
 
@@ -34,6 +49,27 @@ impl Satellite {
         self.tx
             .try_send(Outbound::Plain(Message::Text(message.to_json()?.into())))?;
         Ok(())
+    }
+
+    /// Bulk frames leave `CONTROL_RESERVE` slots free; returns false when dropped.
+    pub(super) fn audio(&self, frame: Outbound) -> bool {
+        self.tx.capacity() > CONTROL_RESERVE && self.tx.try_send(frame).is_ok()
+    }
+
+    /// A satellite that cannot take its terminal Idle is closed instead, so it
+    /// reconnects and learns the idle state from Welcome.
+    pub(super) fn idle(&self, reason: Option<String>) -> bool {
+        let sent = self
+            .control(ControlMessage::State {
+                state: SessionState::Idle,
+                reason,
+            })
+            .is_ok();
+        if !sent {
+            warn!("Outbound queue cannot take terminal Idle; closing satellite");
+            self.close.notify_one();
+        }
+        sent
     }
 }
 
@@ -70,6 +106,25 @@ struct Call {
     active: Arc<AtomicBool>,
     last_volume_request: Option<u64>,
     fenced_downlink_frames: u64,
+    // Uplink received while Starting, flushed in order once the call is live.
+    preroll: VecDeque<Vec<u8>>,
+    preroll_dropped: u64,
+}
+
+impl Call {
+    fn fenced(&self) -> bool {
+        self.reply_cancelled
+            .as_ref()
+            .is_some_and(|fence| fence.load(Ordering::Acquire))
+    }
+
+    fn buffer_preroll(&mut self, pcm: Vec<u8>) {
+        if self.preroll.len() == PREROLL_MAX_FRAMES {
+            self.preroll.pop_front();
+            self.preroll_dropped += 1;
+        }
+        self.preroll.push_back(pcm);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +160,12 @@ impl BridgeState {
     }
 
     fn send_state(&self, id: u64, state: SessionState, reason: Option<String>) {
+        if state == SessionState::Idle {
+            if let Some(client) = self.clients.get(&id) {
+                client.idle(reason);
+            }
+            return;
+        }
         self.control(id, ControlMessage::State { state, reason });
     }
 
@@ -148,6 +209,8 @@ impl BridgeState {
             active,
             last_volume_request: None,
             fenced_downlink_frames: 0,
+            preroll: VecDeque::new(),
+            preroll_dropped: 0,
         });
         id
     }
@@ -292,8 +355,11 @@ impl BridgeState {
                         Some(fence) => Outbound::Fenced(message, fence.clone()),
                         None => Outbound::Plain(message),
                     };
-                    if let Err(err) = client.tx.try_send(outbound) {
-                        debug!(client_id = owner, %err, "Dropping downlink to slow or closed satellite");
+                    if !client.audio(outbound) {
+                        debug!(
+                            client_id = owner,
+                            "Dropping downlink to slow or closed satellite"
+                        );
                     }
                 }
                 self.downlink_seq = self.downlink_seq.wrapping_add(1);
@@ -461,22 +527,48 @@ impl SharedState {
         let backend = self.backend_for_kind(kind);
         match backend.start_call().await {
             Ok(()) => {
-                let mut state = self.state.lock().await;
-                let call = state.call.as_mut().expect("starting call stays reserved");
-                if call.state != SessionState::Idle {
-                    let now = Instant::now();
-                    call.phase = CallPhase::Active { since: now };
-                    call.last_activity = now;
-                    if call.state == SessionState::Connecting {
-                        call.state = SessionState::Listening;
+                // Hold the uplink lane from going live until the pre-roll is
+                // flushed, so live frames queue behind it in order.
+                let _lane = self.uplink_lane.lock().await;
+                let (preroll, dropped) = {
+                    let mut state = self.state.lock().await;
+                    let muted = state
+                        .clients
+                        .get(&owner)
+                        .is_none_or(|c| c.muted == Some(true));
+                    let call = state.call.as_mut().expect("starting call stays reserved");
+                    let preroll = std::mem::take(&mut call.preroll);
+                    let dropped = std::mem::take(&mut call.preroll_dropped);
+                    if call.state != SessionState::Idle {
+                        let now = Instant::now();
+                        call.phase = CallPhase::Active { since: now };
+                        call.last_activity = now;
+                        if call.state == SessionState::Connecting {
+                            call.state = SessionState::Listening;
+                        }
                     }
-                }
+                    let live = call.state != SessionState::Idle && !call.fenced() && !muted;
+                    (if live { preroll } else { VecDeque::new() }, dropped)
+                };
                 info!(
                     source,
                     keyword,
                     backend = backend.name(),
+                    preroll_frames = preroll.len(),
+                    preroll_dropped = dropped,
                     "Voice call started"
                 );
+                if dropped > 0 {
+                    warn!(
+                        dropped,
+                        "Connect outlasted the uplink pre-roll; oldest frames dropped"
+                    );
+                }
+                for pcm in preroll {
+                    if let Err(err) = backend.send_uplink_pcm(pcm).await {
+                        debug!(%err, backend = backend.name(), "Failed flushing pre-roll PCM");
+                    }
+                }
             }
             Err(err) => {
                 warn!(%err, source, keyword, backend = backend.name(), "Failed to start call");
@@ -588,6 +680,8 @@ impl SharedState {
         // Publish Idle only after teardown and draining the old event queue.
         // A satellite can retry as soon as it receives Idle.
         let (kind, owner) = {
+            // Waits out an in-flight uplink send so none reaches a stopping call.
+            let _lane = self.uplink_lane.lock().await;
             let mut state = self.state.lock().await;
             let Some(call) = state.call.as_mut().filter(|call| call.id == id) else {
                 return;
@@ -638,7 +732,7 @@ impl SharedState {
         }
     }
 
-    pub(super) async fn set_client_muted(&self, owner: u64, muted: bool) {
+    pub(super) async fn set_client_muted(self: &Arc<Self>, owner: u64, muted: bool) {
         let call_id = {
             let mut state = self.state.lock().await;
             if let Some(client) = state.clients.get_mut(&owner) {
@@ -647,30 +741,44 @@ impl SharedState {
             if muted {
                 state.cancel_preflight(owner);
             }
-            state
-                .call
-                .as_ref()
-                .filter(|c| c.owner == owner)
-                .map(|c| c.id)
+            state.call.as_mut().filter(|c| c.owner == owner).map(|c| {
+                if muted {
+                    // Nothing captured before a mute is flushed after it.
+                    c.preroll.clear();
+                }
+                c.id
+            })
         };
+        // The bridge already drops this owner's uplink. Mirror the mute into
+        // the backend off the socket reader: a start in progress holds the
+        // transition lock for the whole connect.
         if let Some(id) = call_id {
-            let _transition = self.call_mutex.lock().await;
-            let kind = self
-                .state
-                .lock()
-                .await
-                .call
-                .as_ref()
-                .filter(|c| c.id == id)
-                .map(|c| c.kind);
-            if let Some(kind) = kind {
-                self.sync_mute(kind, muted).await;
-            }
+            let shared = self.clone();
+            tokio::spawn(async move {
+                let _transition = shared.call_mutex.lock().await;
+                let target = {
+                    let state = shared.state.lock().await;
+                    let muted = state.clients.get(&owner).and_then(|c| c.muted);
+                    state
+                        .call
+                        .as_ref()
+                        .filter(|c| c.id == id)
+                        .zip(muted)
+                        .map(|(c, muted)| (c.kind, muted))
+                };
+                // Read the latest value so reordered tasks cannot leave a stale mute.
+                if let Some((kind, muted)) = target {
+                    shared.sync_mute(kind, muted).await;
+                }
+            });
         }
     }
 
+    /// Never takes the transition lock: while the call is Starting, uplink
+    /// goes to its bounded pre-roll; once Active it goes straight to the backend.
     pub(super) async fn uplink(&self, owner: u64, mut pcm: Vec<u8>) {
-        let (call_id, boost_show) = {
+        let _lane = self.uplink_lane.lock().await;
+        let kind = {
             let mut state = self.state.lock().await;
             let Some(client) = state.clients.get(&owner) else {
                 return;
@@ -678,8 +786,7 @@ impl SharedState {
             if client.muted == Some(true) {
                 return;
             }
-            let boost_show = is_echo_show(client.device_id.as_deref());
-            if boost_show {
+            if is_echo_show(client.device_id.as_deref()) {
                 apply_pcm16_gain(&mut pcm, ECHO_SHOW_UPLINK_GAIN);
             }
             if let Some(pending) = state.preflight.as_mut() {
@@ -688,25 +795,21 @@ impl SharedState {
                 }
                 return;
             }
-            let Some(call) = state.call.as_ref().filter(|c| c.owner == owner) else {
+            let Some(call) = state
+                .call
+                .as_mut()
+                .filter(|c| c.owner == owner && !c.fenced())
+            else {
                 return;
             };
-            (call.id, boost_show)
-        };
-        let _ = boost_show;
-        let _transition = self.call_mutex.lock().await;
-        let kind = {
-            let mut state = self.state.lock().await;
-            let Some(call) = state.call.as_mut().filter(|c| {
-                c.id == call_id
-                    && matches!(c.phase, CallPhase::Active { .. })
-                    && !c
-                        .reply_cancelled
-                        .as_ref()
-                        .is_some_and(|fence| fence.load(Ordering::Acquire))
-            }) else {
-                return;
-            };
+            match call.phase {
+                CallPhase::Starting { fallback: false } => {
+                    call.buffer_preroll(pcm);
+                    return;
+                }
+                CallPhase::Active { .. } => {}
+                CallPhase::Starting { fallback: true } | CallPhase::Stopping => return,
+            }
             if compute_pcm16_rms(&pcm) >= ACTIVITY_RMS_THRESHOLD {
                 call.last_activity = Instant::now();
             }
@@ -770,6 +873,7 @@ impl SharedState {
 #[cfg(test)]
 mod reply_tests {
     use super::*;
+    use futures_util::FutureExt;
 
     fn client(tx: mpsc::Sender<Outbound>) -> Satellite {
         Satellite {
@@ -780,6 +884,7 @@ mod reply_tests {
             reply_interrupt: true,
             device_volume: true,
             enrollment: None,
+            close: Arc::default(),
         }
     }
 
@@ -812,8 +917,49 @@ mod reply_tests {
     }
 
     #[test]
+    /// Audit S7: terminal Idle was try_sent into the queue downlink PCM fills,
+    /// so a slow Show could miss it and sit in-call with its wake word off.
+    fn terminal_idle_reaches_a_satellite_whose_queue_downlink_filled() {
+        let (tx, mut rx) = mpsc::channel(CLIENT_OUTBOUND_CAPACITY);
+        let mut state = BridgeState::default();
+        let mut legacy = client(tx);
+        legacy.reply_interrupt = false;
+        let close = legacy.close.clone();
+        state.clients.insert(5, legacy);
+        let kind = BackendKind::MuseGadgetCall;
+        state.reserve_call(5, kind, false);
+        state.call.as_mut().unwrap().phase = CallPhase::Active {
+            since: Instant::now(),
+        };
+        for _ in 0..CLIENT_OUTBOUND_CAPACITY {
+            state.route_event(kind, BackendEvent::DownlinkPcm(vec![38; 640]));
+        }
+        state.send_state(5, SessionState::Idle, Some("idle_timeout".into()));
+        let mut last = None;
+        while let Ok(queued) = rx.try_recv() {
+            last = queued.into_message();
+        }
+        assert_eq!(
+            last,
+            Some(Message::Text(
+                r#"{"type":"state","state":"idle","reason":"idle_timeout"}"#.into()
+            ))
+        );
+        assert!(close.notified().now_or_never().is_none());
+
+        // A queue full even of control frames cannot take Idle: close instead.
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(Outbound::Plain(Message::Text("{}".into())))
+            .ok()
+            .unwrap();
+        let stuck = client(tx);
+        assert!(!stuck.idle(None));
+        assert!(stuck.close.notified().now_or_never().is_some());
+    }
+
+    #[test]
     fn cancellation_fences_audio_already_in_the_socket_writer_queue() {
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::channel(CLIENT_OUTBOUND_CAPACITY);
         let mut state = BridgeState::default();
         state.clients.insert(5, client(tx));
         let kind = BackendKind::MuseGadgetCall;

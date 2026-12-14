@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -40,6 +40,10 @@ mod gaoming_tests;
 const ACTIVITY_RMS_THRESHOLD: f64 = 150.0;
 const CLIENT_OUTBOUND_CAPACITY: usize = 256;
 const BACKEND_EVENT_CAPACITY: usize = 256;
+/// A satellite silent this long is treated as gone and its call released.
+/// The Echo Show pings every 12 s and the Dot every 20 s; the bridge also
+/// sends a WebSocket ping every third of this, which any reading client answers.
+const CLIENT_READ_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Constant-time check of `Authorization: Bearer <token>`. Never logs token bytes.
 pub fn verify_bearer_header(header_value: Option<&str>, expected_token: &str) -> bool {
@@ -126,6 +130,10 @@ struct SharedState {
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
     /// Single-call mutex serializing start_call / stop_call transitions.
     call_mutex: Mutex<()>,
+    /// Orders uplink forwarding against the pre-roll flush and call stop.
+    /// Held only for one backend send, never across a backend start.
+    uplink_lane: Mutex<()>,
+    read_deadline: Duration,
     state: Arc<Mutex<BridgeState>>,
     fences: HashMap<BackendKind, EventFence>,
     next_client_id: AtomicU64,
@@ -174,6 +182,7 @@ pub struct BridgeServer {
     config: AppConfig,
     token: String,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
+    read_deadline: Duration,
     #[cfg(test)]
     gaoming_override: Option<Arc<dyn Services>>,
 }
@@ -188,6 +197,7 @@ impl BridgeServer {
             config,
             token,
             backends,
+            read_deadline: CLIENT_READ_DEADLINE,
             #[cfg(test)]
             gaoming_override: None,
         }
@@ -204,6 +214,7 @@ impl BridgeServer {
             config,
             token,
             backends,
+            read_deadline: CLIENT_READ_DEADLINE,
             #[cfg(test)]
             gaoming_override: None,
         }
@@ -295,6 +306,8 @@ impl BridgeServer {
             default_backend_kind,
             backends: self.backends.clone(),
             call_mutex: Mutex::new(()),
+            uplink_lane: Mutex::new(()),
+            read_deadline: self.read_deadline,
             state: self.state,
             fences,
             next_client_id: AtomicU64::new(1),
@@ -400,6 +413,7 @@ async fn handle_connection(
     let (mut ws_sink, mut ws_read) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(CLIENT_OUTBOUND_CAPACITY);
 
+    let close = Arc::new(Notify::new());
     shared.state.lock().await.clients.insert(
         client_id,
         Satellite {
@@ -410,8 +424,22 @@ async fn handle_connection(
             reply_interrupt: false,
             device_volume: false,
             enrollment: None,
+            close: close.clone(),
         },
     );
+    let read_deadline = shared.read_deadline;
+    // Any inbound frame resets the read deadline. WebSocket pings make a
+    // client that still reads answer even between its own pings.
+    let keepalive = async {
+        let mut tick = tokio::time::interval(read_deadline / 3);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if out_tx.capacity() > calls::CONTROL_RESERVE {
+                let _ = out_tx.try_send(Outbound::Plain(Message::Ping(Vec::new().into())));
+            }
+        }
+    };
 
     let writer = async {
         while let Some(msg) = out_rx.recv().await {
@@ -424,7 +452,16 @@ async fn handle_connection(
         let _ = ws_sink.close().await;
     };
     let reader = async {
-        while let Some(incoming) = ws_read.next().await {
+        loop {
+            let incoming = match tokio::time::timeout(read_deadline, ws_read.next()).await {
+                Ok(Some(incoming)) => incoming,
+                Ok(None) => break,
+                Err(_) => {
+                    warn!(%peer_addr, client_id, deadline_s = read_deadline.as_secs_f32(),
+                        "Satellite read deadline expired; releasing its session");
+                    break;
+                }
+            };
             match incoming {
                 Ok(Message::Text(raw)) => match ControlMessage::from_json(&raw) {
                     Ok(ControlMessage::Hello {
@@ -435,27 +472,32 @@ async fn handle_connection(
                         features,
                         ..
                     }) => {
-                        {
+                        let superseded = {
                             let mut state = shared.state.lock().await;
                             if let Some(profile) = enrollment.as_ref()
-                                && (!profile.matches(&device_id)
-                                    || state.clients.iter().any(|(&id, other)| {
-                                        id != client_id
-                                            && other
-                                                .enrollment
-                                                .as_ref()
-                                                .is_some_and(|other| other.matches(&device_id))
-                                    }))
+                                && !profile.matches(&device_id)
                             {
-                                // Keep the original connection's call owner on a duplicate enrollment.
                                 break;
                             }
-                            let Some(client) = state.clients.get_mut(&client_id) else {
-                                break;
-                            };
-                            if client.device_id.is_some() {
-                                continue;
+                            match state.clients.get(&client_id) {
+                                None => break,
+                                Some(client) if client.device_id.is_some() => continue,
+                                Some(_) => {}
                             }
+                            // A reconnecting device replaces its half-open
+                            // predecessor. Only the same trust class may do so:
+                            // a shared-bearer client never displaces an enrolled one.
+                            let superseded: Vec<(u64, Arc<Notify>)> = state
+                                .clients
+                                .iter()
+                                .filter(|&(&id, other)| {
+                                    id != client_id
+                                        && other.device_id.as_deref() == Some(device_id.as_str())
+                                        && other.enrollment.is_some() == enrollment.is_some()
+                                })
+                                .map(|(&id, other)| (id, other.close.clone()))
+                                .collect();
+                            let client = state.clients.get_mut(&client_id).expect("checked above");
                             client.device_id = Some(device_id.clone());
                             client.enrollment = enrollment.clone();
                             client.accepts_downlink_24k = accepts_downlink_24k;
@@ -465,8 +507,19 @@ async fn handle_connection(
                                     .any(|feature| feature == "reply_interrupt_v1");
                             client.device_volume = client.reply_interrupt
                                 && features.iter().any(|feature| feature == "device_volume_v1");
-                        }
+                            superseded
+                        };
                         info!(%peer_addr, client_id, %device_id, protocol_version, muted, "Satellite Hello received");
+                        for (old, old_close) in superseded {
+                            info!(
+                                client_id,
+                                old_client_id = old,
+                                "Hello supersedes this device's older connection"
+                            );
+                            old_close.notify_one();
+                            // Release its call before Welcome so a trigger right after it is not busy.
+                            shared.disconnect(old).await;
+                        }
                         shared.set_client_muted(client_id, muted).await;
                         let session_state = shared.state.lock().await.state_for(client_id);
                         let welcome = ControlMessage::Welcome {
@@ -578,6 +631,10 @@ async fn handle_connection(
     tokio::select! {
         _ = writer => {}
         _ = reader => {}
+        _ = keepalive => {}
+        _ = close.notified() => {
+            info!(%peer_addr, client_id, "Closing superseded or unreachable satellite");
+        }
     }
     shared.disconnect(client_id).await;
     info!(%peer_addr, client_id, "Satellite disconnected");

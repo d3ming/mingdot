@@ -73,9 +73,8 @@ impl SharedState {
                     })
                     .is_ok()
             }
-            PreflightOutput::Frame(pcm, seq) => state.clients[&owner]
-                .tx
-                .try_send(Outbound::Plain(Message::Binary(
+            PreflightOutput::Frame(pcm, seq) => {
+                state.clients[&owner].audio(Outbound::Plain(Message::Binary(
                     AudioFrame {
                         kind: AudioFrameKind::Downlink,
                         seq,
@@ -84,15 +83,10 @@ impl SharedState {
                     .encode()
                     .into(),
                 )))
-                .is_ok(),
+            }
             PreflightOutput::Idle => {
                 state.clear_preflight();
-                state.clients[&owner]
-                    .control(ControlMessage::State {
-                        state: SessionState::Idle,
-                        reason: None,
-                    })
-                    .is_ok()
+                state.clients[&owner].idle(None)
             }
         }
     }

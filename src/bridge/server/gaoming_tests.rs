@@ -188,9 +188,17 @@ async fn launch(services: Arc<MockServices>) -> (Arc<MockMuse>, SocketAddr, ones
     launch_config(config, services, false).await
 }
 async fn launch_config(
+    config: AppConfig,
+    services: Arc<MockServices>,
+    legacy_events: bool,
+) -> (Arc<MockMuse>, SocketAddr, oneshot::Sender<()>) {
+    launch_with_deadline(config, services, legacy_events, CLIENT_READ_DEADLINE).await
+}
+async fn launch_with_deadline(
     mut config: AppConfig,
     services: Arc<MockServices>,
     legacy_events: bool,
+    read_deadline: Duration,
 ) -> (Arc<MockMuse>, SocketAddr, oneshot::Sender<()>) {
     config.bridge.backend = BackendKind::MuseGadgetCall;
     config.backends.muse_gadget_call.thread_id = "mock-side-thread".into();
@@ -200,6 +208,7 @@ async fn launch_config(
     });
     let mut bridge = BridgeServer::new(config, "local-test".into(), muse.clone());
     bridge.gaoming_override = Some(services);
+    bridge.read_deadline = read_deadline;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel();
@@ -261,11 +270,17 @@ async fn send(client: &mut Socket, msg: ControlMessage) {
 }
 
 async fn receive(client: &mut Socket) -> Message {
-    tokio::time::timeout(Duration::from_secs(5), client.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.next().await.unwrap().unwrap() {
+                // Bridge keepalive; the client library answers it.
+                Message::Ping(_) => continue,
+                other => break other,
+            }
+        }
+    })
+    .await
+    .unwrap()
 }
 
 async fn state(client: &mut Socket, wanted: SessionState) {
@@ -886,7 +901,7 @@ async fn natural_idle_fences_old_events_before_a_second_owner_can_start() {
     )
     .await;
     let mut first = client(address).await;
-    let mut second = client(address).await;
+    let mut second = connect_satellite(address, "mock-dot-2", false, true).await;
     trigger(&mut first, TriggerAction::Start).await;
     state(&mut first, SessionState::Connecting).await;
     state(&mut first, SessionState::Listening).await;
@@ -1161,4 +1176,135 @@ async fn this_device_volume_uses_the_enrolled_show_and_correlates_native_reply()
         Status::Superseded
     );
     stop.send(()).unwrap();
+}
+
+/// Audit P1-2 probe: with a 1500 ms connect, a Ping sent at 569 ms was
+/// answered at 1505 ms and uplink reached Muse as one burst after admission.
+#[tokio::test]
+async fn ping_and_uplink_flow_while_the_backend_is_still_connecting() {
+    use super::calls::PREROLL_MAX_FRAMES;
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let (admit, admission) = oneshot::channel();
+    *muse.start_gate.lock().await = Some(admission);
+    let mut dot = client(address).await;
+    trigger(&mut dot, TriggerAction::Start).await;
+    state(&mut dot, SessionState::Connecting).await;
+    let frames: Vec<Vec<u8>> = (0..PREROLL_MAX_FRAMES as i16 + 5)
+        .map(|i| i.to_le_bytes().repeat(FRAME_BYTES / 2))
+        .collect();
+    for pcm in &frames {
+        frame(&mut dot, pcm).await;
+    }
+    let sent = Instant::now();
+    send(&mut dot, ControlMessage::Ping { ts: 9.0 }).await;
+    assert_eq!(
+        read_control(&mut dot).await,
+        ControlMessage::Pong { ts: 9.0 }
+    );
+    let round_trip = sent.elapsed();
+    assert!(
+        round_trip < Duration::from_millis(50),
+        "{round_trip:?} behind connect"
+    );
+    assert!(
+        muse.replay.lock().await.is_empty(),
+        "uplink before admission"
+    );
+
+    admit.send(()).unwrap();
+    state(&mut dot, SessionState::Listening).await;
+    // The mock echoes each forwarded frame; wait for the last pre-roll frame.
+    let last = frames.last().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !matches!(receive(&mut dot).await, Message::Binary(packet)
+            if AudioFrame::decode(&packet).unwrap().pcm == *last)
+        {}
+    })
+    .await
+    .unwrap();
+    frame(&mut dot, &[77; FRAME_BYTES]).await;
+    expect_audio(&mut dot, AudioFrameKind::Downlink, &[77; FRAME_BYTES]).await;
+    // Bounded drop-oldest: the newest frames, in order, then live uplink.
+    let mut expected = frames[frames.len() - PREROLL_MAX_FRAMES..].to_vec();
+    expected.push(vec![77; FRAME_BYTES]);
+    assert_eq!(*muse.replay.lock().await, expected);
+    shutdown.send(()).unwrap();
+}
+
+/// Audit S1: with no read deadline, a satellite that vanished mid-call kept
+/// the call, and every other device got bridge_busy, for 20-90 s.
+#[tokio::test]
+async fn a_silent_satellite_releases_its_call_at_the_read_deadline() {
+    let deadline = Duration::from_millis(300);
+    let (muse, address, shutdown) = launch_with_deadline(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+        deadline,
+    )
+    .await;
+    let mut gone = client(address).await;
+    trigger(&mut gone, TriggerAction::Start).await;
+    state(&mut gone, SessionState::Connecting).await;
+    state(&mut gone, SessionState::Listening).await;
+    let (entered, in_stop) = oneshot::channel();
+    let (finish, teardown) = oneshot::channel();
+    *muse.stop_gate.lock().await = Some(StopGate {
+        entered,
+        finish: teardown,
+    });
+    // The socket stays open but the client neither reads nor sends.
+    let silent_since = Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), in_stop)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(silent_since.elapsed() >= deadline / 2);
+    finish.send(()).unwrap();
+    let mut next = connect_satellite(address, "mock-dot-2", false, true).await;
+    trigger(&mut next, TriggerAction::Start).await;
+    state(&mut next, SessionState::Connecting).await;
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
+    drop(gone);
+    shutdown.send(()).unwrap();
+}
+
+/// Audit S1: a reconnecting device got bridge_busy while its stale socket
+/// still owned the call.
+#[tokio::test]
+async fn a_second_hello_from_the_same_device_supersedes_its_stale_connection() {
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let mut stale = client(address).await;
+    trigger(&mut stale, TriggerAction::Start).await;
+    state(&mut stale, SessionState::Connecting).await;
+    state(&mut stale, SessionState::Listening).await;
+    // Welcome (asserted idle by the helper) follows the stale call's release.
+    let mut fresh = client(address).await;
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(message)) = stale.next().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    trigger(&mut fresh, TriggerAction::Start).await;
+    state(&mut fresh, SessionState::Connecting).await;
+    state(&mut fresh, SessionState::Listening).await;
+    frame(&mut fresh, &[66; FRAME_BYTES]).await;
+    expect_audio(&mut fresh, AudioFrameKind::Downlink, &[66; FRAME_BYTES]).await;
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 2);
+    shutdown.send(()).unwrap();
 }
