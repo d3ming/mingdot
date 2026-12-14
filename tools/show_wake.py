@@ -362,5 +362,12 @@ def speech_replay(cfg, render, tmp):
             delays.append((hit - first + 1) * 20)
     ok = all(n * 100 >= 95 * totals[k] if k in ("speech", "noisy_speech") else n == 0
              for k, n in hits.items())
-    return {"pass": ok, "hits": dict(hits), "trials": dict(totals),
-            "decision_p95_ms": percentile(delays) if delays else None}
+    # The active Show's 16-frame onset ring can preserve at most 320 ms.
+    # A late hit on a second word can otherwise pass despite losing the first.
+    return {
+        "pass": ok and bool(delays) and max(delays) <= 320,
+        "hits": dict(hits),
+        "trials": dict(totals),
+        "decision_max_ms": max(delays, default=None),
+        "decision_p95_ms": percentile(delays) if delays else None,
+    }

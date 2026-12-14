@@ -83,6 +83,8 @@ def native_metrics(output):
                 "TestVoicedOnsetSurvivesBargeAndClearsAfterUse",
                 "TestSpeechWindowRejectsNoiseAndStaleVotes",
                 "TestOnsetBoundedAndPrivacyWins",
+                "TestInterruptClearsUnconfirmedSpeech",
+                "TestWeakHighHarmonicDoesNotHideSpeechFundamental",
                 "TestPostAECSilenceEchoAndDoubleTalkRemainEvidenceOnly",
                 "TestCancellerNearOverEchoStreakAndHold",
             }.issubset(passed)

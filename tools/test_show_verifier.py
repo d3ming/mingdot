@@ -56,6 +56,8 @@ fixture resumed_to_speaking_ms=2000"""
 --- PASS: TestVoicedOnsetSurvivesBargeAndClearsAfterUse (0.01s)
 --- PASS: TestSpeechWindowRejectsNoiseAndStaleVotes (0.01s)
 --- PASS: TestOnsetBoundedAndPrivacyWins (0.01s)
+--- PASS: TestInterruptClearsUnconfirmedSpeech (0.01s)
+--- PASS: TestWeakHighHarmonicDoesNotHideSpeechFundamental (0.01s)
 --- PASS: TestPostAECSilenceEchoAndDoubleTalkRemainEvidenceOnly (0.01s)
 --- PASS: TestCancellerNearOverEchoStreakAndHold (0.01s)
 SHOW MOCK PASS"""
