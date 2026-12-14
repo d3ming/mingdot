@@ -34,6 +34,7 @@ pub enum BackendEvent {
         reason: Option<String>,
     },
     Earcon(String),
+    InputHold(bool),
     Error {
         code: String,
         message: String,

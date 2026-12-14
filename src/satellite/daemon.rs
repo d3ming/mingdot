@@ -207,6 +207,7 @@ impl SatelliteDaemon {
             device_id: sat.device_id.clone(),
             muted: is_muted.load(Ordering::Acquire),
             accepts_downlink_24k: true,
+            features: Vec::new(),
             audio_format: AudioFormat {
                 encoding: "pcm_s16le".to_string(),
                 sample_rate: self.config.pipewire.sample_rate,

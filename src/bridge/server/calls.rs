@@ -1,5 +1,7 @@
 use super::*;
 use tokio::sync::oneshot;
+pub(super) mod device_control;
+use device_control::{EnrolledDevice, PendingVolume, VoiceOrigin};
 
 pub(super) struct Satellite {
     pub(super) device_id: Option<String>,
@@ -7,7 +9,10 @@ pub(super) struct Satellite {
     // None preserves the legacy behavior of a trigger before Hello, but does
     // not authorize Gaoming capture before the satellite declares its mute state.
     pub(super) muted: Option<bool>,
-    pub(super) tx: mpsc::Sender<Message>,
+    pub(super) tx: mpsc::Sender<Outbound>,
+    pub(super) reply_interrupt: bool,
+    pub(super) device_volume: bool,
+    pub(super) enrollment: Option<EnrolledDevice>,
 }
 
 const ECHO_SHOW_UPLINK_GAIN: f32 = 8.0; // +18 dB to match TECHO5's +21 dB Assist leveling
@@ -26,7 +31,8 @@ fn apply_pcm16_gain(pcm: &mut [u8], factor: f32) {
 
 impl Satellite {
     pub(super) fn control(&self, message: ControlMessage) -> Result<()> {
-        self.tx.try_send(Message::Text(message.to_json()?.into()))?;
+        self.tx
+            .try_send(Outbound::Plain(Message::Text(message.to_json()?.into())))?;
         Ok(())
     }
 }
@@ -39,7 +45,13 @@ pub(super) struct BridgeState {
     next_call_id: u64,
     downlink_seq: u32,
     shutting_down: bool,
+    pending_volume: Option<PendingVolume>,
+    volume_serial: Arc<Mutex<()>>,
+    dot_volume_worker: Arc<Mutex<Option<crate::bridge::gaoming::Worker>>>,
+    next_volume_request: u64,
 }
+
+const FIRST_REPLY_EPOCH: u64 = 1;
 
 struct Call {
     id: u64,
@@ -48,6 +60,14 @@ struct Call {
     phase: CallPhase,
     state: SessionState,
     last_activity: Instant,
+    // The current backends cannot identify a new reply after a local interruption.
+    // Keep this epoch closed until the entire backend call ends.
+    reply_cancelled: Option<Arc<AtomicBool>>,
+    input_held: Option<bool>,
+    origin: Option<VoiceOrigin>,
+    active: Arc<AtomicBool>,
+    last_volume_request: Option<u64>,
+    fenced_downlink_frames: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +126,7 @@ impl BridgeState {
     fn reserve_call(&mut self, owner: u64, kind: BackendKind, fallback: bool) -> u64 {
         let id = self.next_call_id;
         self.next_call_id += 1;
+        let active = Arc::new(AtomicBool::new(true));
         self.call = Some(Call {
             id,
             owner,
@@ -113,69 +134,174 @@ impl BridgeState {
             phase: CallPhase::Starting { fallback },
             state: SessionState::Connecting,
             last_activity: Instant::now(),
+            reply_cancelled: self.clients[&owner]
+                .reply_interrupt
+                .then(|| Arc::new(AtomicBool::new(false))),
+            input_held: None,
+            origin: self.clients[&owner]
+                .enrollment
+                .as_ref()
+                .map(|profile| VoiceOrigin::bind(profile, id, owner, active.clone())),
+            active,
+            last_volume_request: None,
+            fenced_downlink_frames: 0,
         });
         id
     }
 
-    fn route_event(&mut self, kind: BackendKind, event: BackendEvent) {
-        let Some(call) = self
+    fn announce_reply_context(&self, owner: u64, call_id: u64) {
+        if let Some(fence) = self
             .call
-            .as_mut()
-            .filter(|call| call.kind == kind && call.state != SessionState::Idle)
-        else {
+            .as_ref()
+            .and_then(|call| call.reply_cancelled.as_ref())
+            && self.clients[&owner]
+                .control(ControlMessage::ReplyContext {
+                    call_id,
+                    reply_epoch: FIRST_REPLY_EPOCH,
+                })
+                .is_err()
+        {
+            // Never send opted-in audio without its context.
+            fence.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn interrupt_reply(
+        &self,
+        owner: u64,
+        request_id: u64,
+        call_id: u64,
+        reply_epoch: u64,
+    ) {
+        let Some(client) = self.clients.get(&owner) else {
             return;
         };
+        if !client.reply_interrupt {
+            return;
+        }
+        let status = match self.call.as_ref() {
+            Some(call)
+                if call.owner == owner
+                    && call.id == call_id
+                    && reply_epoch == FIRST_REPLY_EPOCH
+                    && matches!(call.phase, CallPhase::Active { .. }) =>
+            {
+                if let Some(fence) = &call.reply_cancelled {
+                    if fence.swap(true, Ordering::AcqRel) {
+                        ReplyInterruptStatus::Superseded
+                    } else {
+                        info!(
+                            input_held = ?call.input_held,
+                            "Reply interrupted locally; backend cancel unavailable"
+                        );
+                        ReplyInterruptStatus::LocalOnly
+                    }
+                } else {
+                    ReplyInterruptStatus::Unsupported
+                }
+            }
+            _ => ReplyInterruptStatus::Superseded,
+        };
+        self.control(
+            owner,
+            ControlMessage::ReplyInterruptResult {
+                request_id,
+                call_id,
+                reply_epoch,
+                status,
+            },
+        );
+    }
+
+    fn route_event(&mut self, kind: BackendKind, event: BackendEvent) -> Option<(u64, String)> {
+        let call = self
+            .call
+            .as_mut()
+            .filter(|call| call.kind == kind && call.state != SessionState::Idle)?;
         let owner = call.owner;
         if matches!(call.phase, CallPhase::Stopping) {
-            return;
+            return None;
+        }
+        if let BackendEvent::State {
+            state: SessionState::Idle,
+            reason,
+        } = &event
+        {
+            if let Some(fence) = &call.reply_cancelled {
+                fence.store(true, Ordering::Release);
+            }
+            call.active.store(false, Ordering::Release);
+            call.state = SessionState::Idle;
+            if matches!(call.phase, CallPhase::Starting { fallback: true }) {
+                // The fallback path owns terminal cleanup before its replay barrier.
+                return None;
+            }
+            return Some((
+                call.id,
+                reason.clone().unwrap_or_else(|| "backend_idle".into()),
+            ));
         }
         if matches!(call.phase, CallPhase::Starting { fallback: true }) {
             // Muse is opening during fallback. Until the recorded prefix has
             // been replayed, Gaoming still owns the satellite's wire state.
-            if matches!(
-                event,
-                BackendEvent::State {
-                    state: SessionState::Idle,
-                    ..
-                }
-            ) {
-                call.state = SessionState::Idle;
-            }
-            return;
+            return None;
         }
+        if let BackendEvent::InputHold(held) = event {
+            call.input_held = Some(held);
+            return None;
+        }
+        let cancelled = call
+            .reply_cancelled
+            .as_ref()
+            .is_some_and(|fence| fence.load(Ordering::Acquire));
         let native = matches!(&event, BackendEvent::DownlinkPcm24k(_));
         match event {
             BackendEvent::State { state, reason } => {
+                if cancelled {
+                    return None;
+                }
                 call.state = state;
-                if state == SessionState::Idle && matches!(call.phase, CallPhase::Active { .. }) {
-                    self.call = None;
-                } else if state == SessionState::Speaking {
+                if state == SessionState::Speaking {
                     call.last_activity = Instant::now();
                 }
                 self.send_state(owner, state, reason);
             }
             BackendEvent::DownlinkPcm(pcm) | BackendEvent::DownlinkPcm24k(pcm) => {
+                if cancelled {
+                    call.fenced_downlink_frames += 1;
+                    return None;
+                }
                 let rms = compute_pcm16_rms(&pcm);
                 if rms >= ACTIVITY_RMS_THRESHOLD {
                     call.last_activity = Instant::now();
                 }
                 if let Some(client) = self.clients.get(&owner) {
                     if is_echo_show(client.device_id.as_deref()) && rms < 15.0 {
-                        return;
+                        return None;
                     }
                     let frame =
                         downlink_frame(pcm, native, client.accepts_downlink_24k, self.downlink_seq);
-                    if let Err(err) = client.tx.try_send(Message::Binary(frame.encode().into())) {
+                    let message = Message::Binary(frame.encode().into());
+                    let outbound = match &call.reply_cancelled {
+                        Some(fence) => Outbound::Fenced(message, fence.clone()),
+                        None => Outbound::Plain(message),
+                    };
+                    if let Err(err) = client.tx.try_send(outbound) {
                         debug!(client_id = owner, %err, "Dropping downlink to slow or closed satellite");
                     }
                 }
                 self.downlink_seq = self.downlink_seq.wrapping_add(1);
             }
-            BackendEvent::Earcon(name) => self.control(owner, ControlMessage::Earcon { name }),
+            BackendEvent::InputHold(_) => unreachable!(),
+            BackendEvent::Earcon(name) if !cancelled => {
+                self.control(owner, ControlMessage::Earcon { name })
+            }
+            BackendEvent::Earcon(_) => {}
             BackendEvent::Error { code, message } => {
                 self.control(owner, ControlMessage::Error { code, message });
             }
         }
+        None
     }
 }
 
@@ -195,15 +321,21 @@ pub(super) async fn route_backend_events(
                 let Some(fence) = fence else { break };
                 let mut state = shared.state.lock().await;
                 for _ in 0..events.len() {
-                    if let Ok(event) = events.try_recv() {
-                        state.route_event(kind, event);
+                    if let Ok(event) = events.try_recv()
+                        && let Some((id, reason)) = state.route_event(kind, event)
+                    {
+                        let shared = shared.clone();
+                        tokio::spawn(async move { shared.stop_call(id, reason).await });
                     }
                 }
                 let _ = fence.send(());
             }
             event = events.recv() => {
                 let Some(event) = event else { break };
-                shared.state.lock().await.route_event(kind, event);
+                if let Some((id, reason)) = shared.state.lock().await.route_event(kind, event) {
+                    let shared = shared.clone();
+                    tokio::spawn(async move { shared.stop_call(id, reason).await });
+                }
             }
         }
     }
@@ -261,6 +393,7 @@ impl SharedState {
         let kind = self.resolve_backend(keyword.as_deref());
         let id = state.reserve_call(owner, kind, false);
         state.send_state(owner, SessionState::Connecting, None);
+        state.announce_reply_context(owner, id);
         let shared = self.clone();
         tokio::spawn(async move {
             shared
@@ -324,9 +457,7 @@ impl SharedState {
             Ok(()) => {
                 let mut state = self.state.lock().await;
                 let call = state.call.as_mut().expect("starting call stays reserved");
-                if call.state == SessionState::Idle {
-                    state.call = None;
-                } else {
+                if call.state != SessionState::Idle {
                     let now = Instant::now();
                     call.phase = CallPhase::Active { since: now };
                     call.last_activity = now;
@@ -381,7 +512,8 @@ impl SharedState {
                 state.send_state(owner, SessionState::Idle, Some("capture_overflow".into()));
                 return ("overflow", Some(Instant::now()));
             }
-            state.reserve_call(owner, kind, true);
+            let id = state.reserve_call(owner, kind, true);
+            state.announce_reply_context(owner, id);
             owner
         };
         self.sync_mute(kind, false).await;
@@ -455,14 +587,23 @@ impl SharedState {
                 return;
             };
             call.phase = CallPhase::Stopping;
+            call.active.store(false, Ordering::Release);
+            if let Some(fence) = &call.reply_cancelled {
+                fence.store(true, Ordering::Release);
+            }
             (call.kind, call.owner)
         };
         self.stop_backend(kind, &reason).await;
         let mut state = self.state.lock().await;
         let call = state.call.take().expect("stopping call stays reserved");
-        if call.state != SessionState::Idle {
-            state.send_state(owner, SessionState::Idle, Some(reason.clone()));
+        state.pending_volume.take();
+        if call.reply_cancelled.is_some() {
+            info!(
+                fenced_downlink_frames = call.fenced_downlink_frames,
+                "Negotiated reply stream closed"
+            );
         }
+        state.send_state(owner, SessionState::Idle, Some(reason.clone()));
         info!(%reason, backend = self.backend_for_kind(kind).name(), "Voice call stopped");
     }
 
@@ -550,11 +691,14 @@ impl SharedState {
         let _transition = self.call_mutex.lock().await;
         let kind = {
             let mut state = self.state.lock().await;
-            let Some(call) = state
-                .call
-                .as_mut()
-                .filter(|c| c.id == call_id && matches!(c.phase, CallPhase::Active { .. }))
-            else {
+            let Some(call) = state.call.as_mut().filter(|c| {
+                c.id == call_id
+                    && matches!(c.phase, CallPhase::Active { .. })
+                    && !c
+                        .reply_cancelled
+                        .as_ref()
+                        .is_some_and(|fence| fence.load(Ordering::Acquire))
+            }) else {
                 return;
             };
             if compute_pcm16_rms(&pcm) >= ACTIVITY_RMS_THRESHOLD {
@@ -595,5 +739,74 @@ impl SharedState {
         if let Some(id) = id {
             self.stop_current(id, "bridge_shutdown".into()).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    fn client(tx: mpsc::Sender<Outbound>) -> Satellite {
+        Satellite {
+            device_id: None,
+            accepts_downlink_24k: false,
+            muted: Some(false),
+            tx,
+            reply_interrupt: true,
+            device_volume: true,
+            enrollment: None,
+        }
+    }
+
+    #[test]
+    fn a_full_context_queue_closes_the_reply_epoch() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Outbound::Plain(Message::Ping(vec![1].into())))
+            .ok()
+            .unwrap();
+        let mut state = BridgeState::default();
+        state.clients.insert(5, client(tx));
+        let id = state.reserve_call(5, BackendKind::MuseGadgetCall, false);
+        state.announce_reply_context(5, id);
+        assert!(
+            state
+                .call
+                .as_ref()
+                .unwrap()
+                .reply_cancelled
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire)
+        );
+        rx.try_recv().unwrap();
+        state.route_event(
+            BackendKind::MuseGadgetCall,
+            BackendEvent::DownlinkPcm(vec![38; 640]),
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancellation_fences_audio_already_in_the_socket_writer_queue() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut state = BridgeState::default();
+        state.clients.insert(5, client(tx));
+        let kind = BackendKind::MuseGadgetCall;
+        let id = state.reserve_call(5, kind, false);
+        state.announce_reply_context(5, id);
+        state.call.as_mut().unwrap().phase = CallPhase::Active {
+            since: Instant::now(),
+        };
+        state.route_event(kind, BackendEvent::DownlinkPcm(vec![38; 640]));
+        state.interrupt_reply(5, 7, id, FIRST_REPLY_EPOCH);
+        assert!(matches!(
+            rx.try_recv().unwrap().into_message(),
+            Some(Message::Text(_))
+        ));
+        assert!(rx.try_recv().unwrap().into_message().is_none());
+        assert!(matches!(
+            rx.try_recv().unwrap().into_message(),
+            Some(Message::Text(_))
+        ));
     }
 }

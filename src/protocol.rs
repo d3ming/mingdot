@@ -140,6 +140,40 @@ pub enum TriggerSource {
     WakeWord,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyInterruptStatus {
+    LocalOnly,
+    Superseded,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceVolumeAction {
+    Read,
+    Set,
+    Step,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceVolumeStatus {
+    Done,
+    Noop,
+    Failed,
+    Uncertain,
+    Superseded,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeVolume {
+    pub step: u8,
+    pub steps: u8,
+    pub output_muted: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
@@ -149,6 +183,8 @@ pub enum ControlMessage {
         muted: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         accepts_downlink_24k: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
         #[serde(default)]
         audio_format: AudioFormat,
     },
@@ -158,6 +194,37 @@ pub enum ControlMessage {
         session_state: SessionState,
         #[serde(default)]
         audio_format: AudioFormat,
+    },
+    ReplyContext {
+        call_id: u64,
+        reply_epoch: u64,
+    },
+    ReplyInterrupt {
+        request_id: u64,
+        call_id: u64,
+        reply_epoch: u64,
+    },
+    ReplyInterruptResult {
+        request_id: u64,
+        call_id: u64,
+        reply_epoch: u64,
+        status: ReplyInterruptStatus,
+    },
+    DeviceVolumeRequest {
+        call_id: u64,
+        request_id: u64,
+        action: DeviceVolumeAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        value: Option<i16>,
+    },
+    DeviceVolumeResult {
+        call_id: u64,
+        request_id: u64,
+        status: DeviceVolumeStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<NativeVolume>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<NativeVolume>,
     },
     Trigger {
         action: TriggerAction,

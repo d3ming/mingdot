@@ -75,7 +75,7 @@ impl SharedState {
             }
             PreflightOutput::Frame(pcm, seq) => state.clients[&owner]
                 .tx
-                .try_send(Message::Binary(
+                .try_send(Outbound::Plain(Message::Binary(
                     AudioFrame {
                         kind: AudioFrameKind::Downlink,
                         seq,
@@ -83,7 +83,7 @@ impl SharedState {
                     }
                     .encode()
                     .into(),
-                ))
+                )))
                 .is_ok(),
             PreflightOutput::Idle => {
                 state.clear_preflight();
@@ -152,7 +152,20 @@ impl SharedState {
         if let Some(intent) = intent.filter(|_| services.armed() && turn.may_dispatch()) {
             let category = intent.category();
             let announcement_chars = intent.announcement_chars();
-            let execution = services.execute(intent, turn.clone()).await;
+            let execution = if !self.config.bridge.local_devices.is_empty()
+                && matches!(intent, crate::bridge::gaoming::Intent::Volume(_))
+            {
+                // This turn never opened a backend call, so it has no call-bound
+                // volume context. Do not send it to the old single-Dot target.
+                crate::bridge::gaoming::Execution {
+                    phrase: crate::bridge::gaoming::Phrase::Failure,
+                    result: "unsupported",
+                    reply: Duration::ZERO,
+                    verified: Duration::ZERO,
+                }
+            } else {
+                services.execute(intent, turn.clone()).await
+            };
             if !turn.active() {
                 return;
             }

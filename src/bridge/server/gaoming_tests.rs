@@ -214,9 +214,20 @@ async fn client(address: SocketAddr) -> Socket {
 }
 
 async fn connect_satellite(address: SocketAddr, name: &str, muted: bool, native: bool) -> Socket {
+    connect_with_features(address, name, muted, native, "local-test", &[]).await
+}
+
+async fn connect_with_features(
+    address: SocketAddr,
+    name: &str,
+    muted: bool,
+    native: bool,
+    bearer: &str,
+    features: &[&str],
+) -> Socket {
     let mut req = format!("ws://{address}/ws").into_client_request().unwrap();
     req.headers_mut()
-        .insert("Authorization", "Bearer local-test".parse().unwrap());
+        .insert("Authorization", format!("Bearer {bearer}").parse().unwrap());
     let (mut client, _) = connect_async(req).await.unwrap();
     send(
         &mut client,
@@ -225,6 +236,7 @@ async fn connect_satellite(address: SocketAddr, name: &str, muted: bool, native:
             device_id: name.into(),
             muted,
             accepts_downlink_24k: native,
+            features: features.iter().map(|feature| (*feature).into()).collect(),
             audio_format: AudioFormat::default(),
         },
     )
@@ -696,5 +708,378 @@ async fn accepted_bedroom_announcement_emits_idle_without_speaking_or_muse() {
     state(&mut dot, SessionState::Idle).await;
     assert_eq!(services.applies.load(Ordering::Relaxed), 1);
     assert_eq!(muse.starts.load(Ordering::Relaxed), 0);
+    stop.send(()).unwrap();
+}
+
+async fn read_control(socket: &mut Socket) -> ControlMessage {
+    let Message::Text(msg) = receive(socket).await else {
+        panic!("expected control frame");
+    };
+    ControlMessage::from_json(&msg).unwrap()
+}
+
+#[tokio::test]
+async fn reply_interrupt_fences_call_without_stopping_it_and_keeps_stop_available() {
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let mut show = connect_with_features(
+        address,
+        "mock-show",
+        false,
+        false,
+        "local-test",
+        &["reply_interrupt_v1"],
+    )
+    .await;
+    let mut other = connect_with_features(
+        address,
+        "other",
+        false,
+        false,
+        "local-test",
+        &["reply_interrupt_v1"],
+    )
+    .await;
+    trigger(&mut show, TriggerAction::Start).await;
+    state(&mut show, SessionState::Connecting).await;
+    let context = read_control(&mut show).await;
+    assert_eq!(
+        context,
+        ControlMessage::ReplyContext {
+            call_id: 0,
+            reply_epoch: 1
+        }
+    );
+    state(&mut show, SessionState::Listening).await;
+    let interrupt = ControlMessage::ReplyInterrupt {
+        request_id: 7,
+        call_id: 0,
+        reply_epoch: 1,
+    };
+    send(&mut other, interrupt.clone()).await;
+    let result = |status| ControlMessage::ReplyInterruptResult {
+        request_id: 7,
+        call_id: 0,
+        reply_epoch: 1,
+        status,
+    };
+    assert_eq!(
+        read_control(&mut other).await,
+        result(ReplyInterruptStatus::Superseded)
+    );
+    frame(&mut show, &[41; FRAME_BYTES]).await;
+    expect_audio(&mut show, AudioFrameKind::Downlink, &[41; FRAME_BYTES]).await;
+    send(&mut show, interrupt.clone()).await;
+    assert_eq!(
+        read_control(&mut show).await,
+        result(ReplyInterruptStatus::LocalOnly)
+    );
+    send(&mut show, interrupt).await;
+    assert_eq!(
+        read_control(&mut show).await,
+        result(ReplyInterruptStatus::Superseded)
+    );
+    let events = muse.events.lock().await.as_ref().unwrap().clone();
+    events
+        .send(BackendEvent::DownlinkPcm(vec![63; FRAME_BYTES]))
+        .await
+        .unwrap();
+    frame(&mut show, &[63; FRAME_BYTES]).await;
+    ping(&mut show, 5.0).await;
+    assert_eq!(*muse.replay.lock().await, vec![vec![41; FRAME_BYTES]]);
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 0);
+    trigger(&mut show, TriggerAction::Stop).await;
+    state(&mut show, SessionState::Idle).await;
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn natural_idle_fences_old_events_before_a_second_owner_can_start() {
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let mut first = client(address).await;
+    let mut second = client(address).await;
+    trigger(&mut first, TriggerAction::Start).await;
+    state(&mut first, SessionState::Connecting).await;
+    state(&mut first, SessionState::Listening).await;
+    let (entered, in_stop) = oneshot::channel();
+    let (finish, teardown) = oneshot::channel();
+    *muse.stop_gate.lock().await = Some(StopGate {
+        entered,
+        finish: teardown,
+    });
+    let events = muse.events.lock().await.as_ref().unwrap().clone();
+    events
+        .send(BackendEvent::State {
+            state: SessionState::Idle,
+            reason: Some("remote_stop".into()),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), in_stop)
+        .await
+        .unwrap()
+        .unwrap();
+    busy(&mut second, TriggerAction::Start).await;
+    events
+        .send(BackendEvent::DownlinkPcm(vec![99; FRAME_BYTES]))
+        .await
+        .unwrap();
+    events
+        .send(BackendEvent::State {
+            state: SessionState::Idle,
+            reason: Some("late_old_idle".into()),
+        })
+        .await
+        .unwrap();
+    finish.send(()).unwrap();
+    assert_eq!(
+        read_control(&mut first).await,
+        ControlMessage::State {
+            state: SessionState::Idle,
+            reason: Some("remote_stop".into())
+        }
+    );
+    trigger(&mut second, TriggerAction::Start).await;
+    state(&mut second, SessionState::Connecting).await;
+    state(&mut second, SessionState::Listening).await;
+    frame(&mut second, &[66; FRAME_BYTES]).await;
+    expect_audio(&mut second, AudioFrameKind::Downlink, &[66; FRAME_BYTES]).await;
+    ping(&mut first, 1.0).await;
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn this_device_volume_uses_the_enrolled_show_and_correlates_native_reply() {
+    use crate::config::{LocalDeviceConfig, LocalDeviceKind};
+    use crate::protocol::{DeviceVolumeAction::*, DeviceVolumeStatus as Status, NativeVolume};
+
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(fixture.path(), "TEST_SHOW_BEARER=fixture-show-local\n").unwrap();
+    let mut config = AppConfig::default();
+    config.bridge.backend = BackendKind::MuseGadgetCall;
+    config.bridge.local_devices.insert(
+        "fixture-show".into(),
+        LocalDeviceConfig {
+            auth_token_env: "TEST_SHOW_BEARER".into(),
+            label: "Fixture Show".into(),
+            kind: LocalDeviceKind::EchoShow,
+        },
+    );
+    let muse = Arc::new(MockMuse {
+        legacy_events: true,
+        ..Default::default()
+    });
+    let bridge = BridgeServer::new(config, "local-test".into(), muse)
+        .enroll_local_devices(Some(fixture.path()))
+        .unwrap();
+    let controls = bridge.device_control();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    tokio::spawn(bridge.run_with_listener(listener, async {
+        let _ = stopped.await;
+    }));
+    let features = &["reply_interrupt_v1", "device_volume_v1"];
+    let mut foreign = connect_with_features(
+        address,
+        "fixture-show",
+        false,
+        false,
+        "local-test",
+        features,
+    )
+    .await;
+    trigger(&mut foreign, TriggerAction::Start).await;
+    state(&mut foreign, SessionState::Connecting).await;
+    assert!(matches!(
+        read_control(&mut foreign).await,
+        ControlMessage::ReplyContext { call_id: 0, .. }
+    ));
+    state(&mut foreign, SessionState::Listening).await;
+    assert!(controls.origin(0).await.is_none());
+    trigger(&mut foreign, TriggerAction::Stop).await;
+    state(&mut foreign, SessionState::Idle).await;
+
+    let mut show = connect_with_features(
+        address,
+        "fixture-show",
+        false,
+        false,
+        "fixture-show-local",
+        features,
+    )
+    .await;
+    trigger(&mut show, TriggerAction::Start).await;
+    state(&mut show, SessionState::Connecting).await;
+    assert_eq!(
+        read_control(&mut show).await,
+        ControlMessage::ReplyContext {
+            call_id: 1,
+            reply_epoch: 1
+        }
+    );
+    state(&mut show, SessionState::Listening).await;
+    let origin = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(origin) = controls.origin(1).await {
+                break origin;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(origin.label(), "Fixture Show");
+    assert!(origin.terse_responses());
+    assert!(origin.volume_supported());
+    let at = |step| NativeVolume {
+        step,
+        steps: 30,
+        output_muted: Some(true),
+    };
+
+    let control = controls.clone();
+    let bound = origin.clone();
+    let set = tokio::spawn(async move { control.volume(&bound, 41, Set, Some(50)).await });
+    let ControlMessage::DeviceVolumeRequest {
+        call_id,
+        request_id,
+        action: Set,
+        value: Some(50),
+    } = read_control(&mut show).await
+    else {
+        panic!("expected signed Show's volume request");
+    };
+    send(
+        &mut foreign,
+        ControlMessage::DeviceVolumeResult {
+            call_id,
+            request_id,
+            status: Status::Done,
+            before: Some(at(7)),
+            after: Some(at(15)),
+        },
+    )
+    .await;
+    ping(&mut foreign, 2.0).await;
+    assert!(
+        !set.is_finished(),
+        "another socket cannot attest this device's state"
+    );
+    send(
+        &mut show,
+        ControlMessage::DeviceVolumeResult {
+            call_id,
+            request_id,
+            status: Status::Done,
+            before: Some(at(7)),
+            after: Some(at(15)),
+        },
+    )
+    .await;
+    assert_eq!(set.await.unwrap().after, Some(at(15)));
+    assert_eq!(
+        controls.volume(&origin, 41, Step, Some(1)).await.status,
+        Status::Superseded
+    );
+
+    let control = controls.clone();
+    let bound = origin.clone();
+    let step = tokio::spawn(async move { control.volume(&bound, 42, Step, Some(1)).await });
+    let ControlMessage::DeviceVolumeRequest {
+        call_id,
+        request_id,
+        action: Step,
+        value: Some(1),
+    } = read_control(&mut show).await
+    else {
+        panic!("expected one step");
+    };
+    send(
+        &mut show,
+        ControlMessage::DeviceVolumeResult {
+            call_id,
+            request_id,
+            status: Status::Done,
+            before: Some(at(15)),
+            after: Some(at(17)),
+        },
+    )
+    .await;
+    let ControlMessage::DeviceVolumeRequest {
+        call_id,
+        request_id,
+        action: Read,
+        value: None,
+    } = read_control(&mut show).await
+    else {
+        panic!("invalid write readback warrants one read, no replay");
+    };
+    send(
+        &mut show,
+        ControlMessage::DeviceVolumeResult {
+            call_id,
+            request_id,
+            status: Status::Done,
+            before: None,
+            after: Some(at(16)),
+        },
+    )
+    .await;
+    let receipt = step.await.unwrap();
+    assert_eq!(receipt.status, Status::Uncertain);
+    assert_eq!(receipt.after, Some(at(16)));
+
+    let control = controls.clone();
+    let bound = origin.clone();
+    let timeout = tokio::spawn(async move { control.volume(&bound, 43, Set, Some(20)).await });
+    let ControlMessage::DeviceVolumeRequest {
+        action: Set,
+        value: Some(20),
+        ..
+    } = read_control(&mut show).await
+    else {
+        panic!("expected absolute write");
+    };
+    let ControlMessage::DeviceVolumeRequest {
+        call_id,
+        request_id,
+        action: Read,
+        value: None,
+    } = read_control(&mut show).await
+    else {
+        panic!("timeout warrants one read, no replay");
+    };
+    send(
+        &mut show,
+        ControlMessage::DeviceVolumeResult {
+            call_id,
+            request_id,
+            status: Status::Done,
+            before: None,
+            after: Some(at(6)),
+        },
+    )
+    .await;
+    let receipt = timeout.await.unwrap();
+    assert_eq!(receipt.status, Status::Uncertain);
+    assert_eq!(receipt.after, Some(at(6)));
+
+    trigger(&mut show, TriggerAction::Stop).await;
+    state(&mut show, SessionState::Idle).await;
+    assert_eq!(
+        controls.volume(&origin, 44, Read, None).await.status,
+        Status::Superseded
+    );
     stop.send(()).unwrap();
 }

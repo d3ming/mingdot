@@ -68,14 +68,14 @@ pub(in crate::bridge) trait Services: Send + Sync {
     fn record(&self, _timing: super::Timing) {}
 }
 
-struct Worker {
+pub(in crate::bridge) struct Worker {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
 impl Worker {
-    fn spawn(mut command: Command) -> Result<Self> {
+    pub(in crate::bridge) fn spawn(mut command: Command) -> Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -101,7 +101,7 @@ impl Worker {
         Ok(serde_json::from_slice(&line)?)
     }
 
-    async fn exchange(&mut self, request: Value) -> Result<Value> {
+    pub(in crate::bridge) async fn exchange(&mut self, request: Value) -> Result<Value> {
         let mut data = serde_json::to_vec(&request)?;
         ensure!(data.len() < MAX_LINE as usize, "worker request too large");
         data.push(b'\n');

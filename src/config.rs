@@ -111,6 +111,21 @@ pub fn normalize_route_key(raw: &str) -> String {
         .replace('-', "_")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalDeviceKind {
+    EchoShow,
+    Dot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalDeviceConfig {
+    pub auth_token_env: String,
+    pub label: String,
+    pub kind: LocalDeviceKind,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BridgeConfig {
@@ -121,6 +136,8 @@ pub struct BridgeConfig {
     /// Optional wake-word label -> backend route overrides (e.g. `hey_dot = "chatgpt-dot-call"`,
     /// `hey_muse = "muse-gadget-call"`). Unmatched triggers and Action button presses use `backend`.
     pub routes: HashMap<String, BackendKind>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub local_devices: HashMap<String, LocalDeviceConfig>,
     pub idle_timeout_sec: u64,
     pub max_call_duration_sec: u64,
 }
@@ -133,6 +150,7 @@ impl Default for BridgeConfig {
             auth_token_env: "DOTDOT_TOKEN".to_string(),
             backend: BackendKind::ChatgptDotCall,
             routes: HashMap::new(),
+            local_devices: HashMap::new(),
             idle_timeout_sec: 90,
             max_call_duration_sec: 1800,
         }

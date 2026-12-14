@@ -1641,6 +1641,12 @@ impl VoiceBackend for MuseGadgetBackend {
                 let mut speaking = false;
                 let mut last_loud: Option<Instant> = None;
                 let mut input_held = false;
+                let mut hold_transitions = 0_u64;
+                let mut hold_drops = 0_u64;
+                let mut forwarded_frames = 0_u64;
+                let mut forwarded_voice_frames = 0_u64;
+                let mut speech_starts = 0_u64;
+                let mut cleared_reply_frames = 0_usize;
                 let mut end_reason = "remote_end".to_string();
 
                 let mut ping_ticker = tokio::time::interval(Duration::from_secs(20));
@@ -1721,7 +1727,11 @@ impl VoiceBackend for MuseGadgetBackend {
                         pcm = uplink_rx.recv() => {
                             match pcm {
                                 Some(pcm16) => {
-                                    if muted_flag.load(Ordering::Acquire) || input_held {
+                                    if muted_flag.load(Ordering::Acquire) {
+                                        continue;
+                                    }
+                                    if input_held {
+                                        hold_drops += 1;
                                         continue;
                                     }
                                     if half_duplex && speaking {
@@ -1732,6 +1742,7 @@ impl VoiceBackend for MuseGadgetBackend {
                                     let needed = UPLINK_16K_FRAME_SAMPLES * 2;
                                     while uplink_16k_buf.len() >= needed {
                                         let chunk16: Vec<u8> = uplink_16k_buf.drain(..needed).collect();
+                                        let has_voice = silence.is_speech(&chunk16);
                                         let pcm24 = resample_pcm16_linear(&chunk16, ECHO_SAMPLE_RATE, MUSE_SAMPLE_RATE);
                                         let b64 = base64::engine::general_purpose::STANDARD.encode(&pcm24);
                                         let ts_ms = SystemTime::now()
@@ -1758,6 +1769,8 @@ impl VoiceBackend for MuseGadgetBackend {
                                                     end_reason = "transport_send_failed".to_string();
                                                     break;
                                                 }
+                                                forwarded_frames += 1;
+                                                forwarded_voice_frames += u64::from(has_voice);
                                             }
                                             Err(err) => {
                                                 warn!(%err, "Noise encrypt uplink failed");
@@ -1805,9 +1818,17 @@ impl VoiceBackend for MuseGadgetBackend {
                                                 if kind == "hatch.voice.switch_input_hold"
                                                     && let Some(h) = evt.get("held").and_then(|v| v.as_bool())
                                                 {
-                                                    input_held = h;
+                                                    if input_held != h {
+                                                        input_held = h;
+                                                        hold_transitions += 1;
+                                                        if let Some(tx) = &events_tx {
+                                                            let _ = tx.try_send(BackendEvent::InputHold(h));
+                                                        }
+                                                    }
                                                 } else if kind == "input_audio_buffer.speech_started" {
-                                                    // Barge-in: flush queued playback audio immediately.
+                                                    speech_starts += 1;
+                                                    cleared_reply_frames += downlink_queue.len();
+                                                    // Clear only the Muse backend's unsent reply audio.
                                                     downlink_queue.clear();
                                                     queued_speech = 0;
                                                     downlink_24k_buf.clear();
@@ -1882,6 +1903,15 @@ impl VoiceBackend for MuseGadgetBackend {
                     }
                 }
 
+                info!(
+                    forwarded_frames,
+                    forwarded_voice_frames,
+                    hold_transitions,
+                    hold_drops,
+                    speech_starts,
+                    cleared_reply_frames,
+                    "Muse voice frame totals"
+                );
                 // Automatic and manual hang-up must both reach Idle even if
                 // the socket cannot write the end-call request or close.
                 let _ = tokio::time::timeout(Duration::from_secs(2), async {

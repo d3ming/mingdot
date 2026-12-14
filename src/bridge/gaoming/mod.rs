@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(test)]
 pub(super) use bedroom::Reply as BedroomReply;
+pub(super) use intent::Intent;
+pub(super) use intent::Phrase;
 pub(super) use intent::parse;
 #[cfg(test)]
-pub(super) use intent::{Intent, Phrase};
-#[cfg(test)]
-pub(super) use runtime::{AsrReply, Execution, Job};
-pub(super) use runtime::{GaomingRuntime, Services};
+pub(super) use runtime::{AsrReply, Job};
+pub(super) use runtime::{Execution, GaomingRuntime, Services, Worker};
 
 pub(super) const FRAME_BYTES: usize = 640;
 pub(super) const ENDPOINT_MS: u64 = 440;

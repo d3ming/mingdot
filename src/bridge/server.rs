@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -21,7 +21,8 @@ use crate::backends::{BackendError, BackendEvent, VoiceBackend};
 use crate::config::{AppConfig, BackendKind};
 use crate::protocol::{
     AudioFormat, AudioFrame, AudioFrameKind, ControlMessage, DEFAULT_SAMPLE_RATE,
-    NATIVE_MUSE_SAMPLE_RATE, PROTOCOL_VERSION, SessionState, TriggerAction, compute_pcm16_rms,
+    NATIVE_MUSE_SAMPLE_RATE, PROTOCOL_VERSION, ReplyInterruptStatus, SessionState, TriggerAction,
+    compute_pcm16_rms,
 };
 
 use super::gaoming::{FRAME_BYTES, GaomingRuntime, REPLAY_MAX_BYTES, SPEECH_RMS, Services, Turn};
@@ -29,6 +30,8 @@ use super::gaoming::{FRAME_BYTES, GaomingRuntime, REPLAY_MAX_BYTES, SPEECH_RMS, 
 mod calls;
 mod preflight;
 
+use calls::device_control::EnrolledDevice;
+pub use calls::device_control::{DeviceControl, DeviceVolumeReceipt, VoiceOrigin};
 use calls::{BridgeState, EventFence, Satellite, route_backend_events};
 
 #[cfg(test)]
@@ -101,13 +104,29 @@ enum PreflightOutput {
     Idle,
 }
 
+enum Outbound {
+    Plain(Message),
+    Fenced(Message, Arc<AtomicBool>),
+}
+
+impl Outbound {
+    fn into_message(self) -> Option<Message> {
+        match self {
+            Self::Plain(message) => Some(message),
+            Self::Fenced(message, cancelled) => {
+                (!cancelled.load(Ordering::Acquire)).then_some(message)
+            }
+        }
+    }
+}
+
 struct SharedState {
     config: AppConfig,
     default_backend_kind: BackendKind,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
     /// Single-call mutex serializing start_call / stop_call transitions.
     call_mutex: Mutex<()>,
-    state: Mutex<BridgeState>,
+    state: Arc<Mutex<BridgeState>>,
     fences: HashMap<BackendKind, EventFence>,
     next_client_id: AtomicU64,
     gaoming: Option<Arc<dyn Services>>,
@@ -150,6 +169,8 @@ fn downlink_frame(pcm: Vec<u8>, native_muse: bool, supports_24k: bool, seq: u32)
 }
 
 pub struct BridgeServer {
+    state: Arc<Mutex<BridgeState>>,
+    enrolled_devices: Arc<Vec<EnrolledDevice>>,
     config: AppConfig,
     token: String,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
@@ -162,6 +183,8 @@ impl BridgeServer {
         let mut backends = HashMap::new();
         backends.insert(config.bridge.backend, backend);
         Self {
+            state: Arc::default(),
+            enrolled_devices: Arc::default(),
             config,
             token,
             backends,
@@ -176,12 +199,25 @@ impl BridgeServer {
         backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
     ) -> Self {
         Self {
+            state: Arc::default(),
+            enrolled_devices: Arc::default(),
             config,
             token,
             backends,
             #[cfg(test)]
             gaoming_override: None,
         }
+    }
+
+    /// Load optional per-device credentials without affecting the shared voice bearer.
+    pub fn enroll_local_devices(mut self, dotenv: Option<&std::path::Path>) -> Result<Self> {
+        self.enrolled_devices = Arc::new(EnrolledDevice::load(&self.config, &self.token, dotenv)?);
+        Ok(self)
+    }
+
+    /// In-process adapter. A transport must supply its own authenticated, call-correlated ingress.
+    pub fn device_control(&self) -> DeviceControl {
+        DeviceControl::new(self.state.clone(), self.config.deploy.ssh_host.clone())
     }
 
     pub async fn bind(&self) -> Result<TcpListener> {
@@ -259,7 +295,7 @@ impl BridgeServer {
             default_backend_kind,
             backends: self.backends.clone(),
             call_mutex: Mutex::new(()),
-            state: Mutex::new(BridgeState::default()),
+            state: self.state,
             fences,
             next_client_id: AtomicU64::new(1),
             gaoming,
@@ -299,7 +335,8 @@ impl BridgeServer {
                         Ok((stream, peer_addr)) => {
                             let conn_shared = Arc::clone(&shared);
                             let token = Arc::clone(&expected_token);
-                            connections.spawn(handle_connection(stream, peer_addr, token, conn_shared));
+                            let enrollments = self.enrolled_devices.clone();
+                            connections.spawn(handle_connection(stream, peer_addr, token, enrollments, conn_shared));
                         }
                         Err(err) => {
                             warn!(%err, "TCP accept error");
@@ -325,14 +362,20 @@ async fn handle_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
     expected_token: Arc<String>,
+    enrollments: Arc<Vec<EnrolledDevice>>,
     shared: Arc<SharedState>,
 ) {
+    let mut enrollment = None;
     let ws_stream = match accept_hdr_async(stream, |req: &Request, resp: Response| {
         let auth = req
             .headers()
             .get(http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
-        if !verify_bearer_header(auth, &expected_token) {
+        enrollment = enrollments
+            .iter()
+            .find(|profile| profile.authenticates(auth))
+            .cloned();
+        if enrollment.is_none() && !verify_bearer_header(auth, &expected_token) {
             warn!(%peer_addr, "Rejected WebSocket connection with missing or invalid Bearer token");
             let err_resp: ErrorResponse = http::Response::builder()
                 .status(http::StatusCode::UNAUTHORIZED)
@@ -355,7 +398,7 @@ async fn handle_connection(
     info!(%peer_addr, client_id, "Authenticated satellite WebSocket connected");
 
     let (mut ws_sink, mut ws_read) = ws_stream.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<Message>(CLIENT_OUTBOUND_CAPACITY);
+    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(CLIENT_OUTBOUND_CAPACITY);
 
     shared.state.lock().await.clients.insert(
         client_id,
@@ -364,12 +407,17 @@ async fn handle_connection(
             tx: out_tx.clone(),
             muted: None,
             accepts_downlink_24k: false,
+            reply_interrupt: false,
+            device_volume: false,
+            enrollment: None,
         },
     );
 
     let writer = async {
         while let Some(msg) = out_rx.recv().await {
-            if ws_sink.send(msg).await.is_err() {
+            if let Some(message) = msg.into_message()
+                && ws_sink.send(message).await.is_err()
+            {
                 break;
             }
         }
@@ -384,12 +432,39 @@ async fn handle_connection(
                         device_id,
                         muted,
                         accepts_downlink_24k,
+                        features,
                         ..
                     }) => {
-                        if let Some(client) = shared.state.lock().await.clients.get_mut(&client_id)
                         {
+                            let mut state = shared.state.lock().await;
+                            if let Some(profile) = enrollment.as_ref()
+                                && (!profile.matches(&device_id)
+                                    || state.clients.iter().any(|(&id, other)| {
+                                        id != client_id
+                                            && other
+                                                .enrollment
+                                                .as_ref()
+                                                .is_some_and(|other| other.matches(&device_id))
+                                    }))
+                            {
+                                // Keep the original connection's call owner on a duplicate enrollment.
+                                break;
+                            }
+                            let Some(client) = state.clients.get_mut(&client_id) else {
+                                break;
+                            };
+                            if client.device_id.is_some() {
+                                continue;
+                            }
                             client.device_id = Some(device_id.clone());
+                            client.enrollment = enrollment.clone();
                             client.accepts_downlink_24k = accepts_downlink_24k;
+                            client.reply_interrupt = protocol_version == PROTOCOL_VERSION
+                                && features
+                                    .iter()
+                                    .any(|feature| feature == "reply_interrupt_v1");
+                            client.device_volume = client.reply_interrupt
+                                && features.iter().any(|feature| feature == "device_volume_v1");
                         }
                         info!(%peer_addr, client_id, %device_id, protocol_version, muted, "Satellite Hello received");
                         shared.set_client_muted(client_id, muted).await;
@@ -401,8 +476,40 @@ async fn handle_connection(
                             audio_format: shared.audio_format(),
                         };
                         if let Ok(json) = welcome.to_json() {
-                            let _ = out_tx.send(Message::Text(json.into())).await;
+                            let _ = out_tx
+                                .send(Outbound::Plain(Message::Text(json.into())))
+                                .await;
                         }
+                    }
+                    Ok(ControlMessage::ReplyInterrupt {
+                        request_id,
+                        call_id,
+                        reply_epoch,
+                    }) => {
+                        shared.state.lock().await.interrupt_reply(
+                            client_id,
+                            request_id,
+                            call_id,
+                            reply_epoch,
+                        );
+                    }
+                    Ok(ControlMessage::DeviceVolumeResult {
+                        call_id,
+                        request_id,
+                        status,
+                        before,
+                        after,
+                    }) => {
+                        shared.state.lock().await.accept_device_volume(
+                            client_id,
+                            call_id,
+                            request_id,
+                            DeviceVolumeReceipt {
+                                status,
+                                before,
+                                after,
+                            },
+                        );
                     }
                     Ok(ControlMessage::Trigger {
                         action,
@@ -419,7 +526,9 @@ async fn handle_connection(
                     }
                     Ok(ControlMessage::Ping { ts }) => {
                         if let Ok(json) = (ControlMessage::Pong { ts }).to_json() {
-                            let _ = out_tx.send(Message::Text(json.into())).await;
+                            let _ = out_tx
+                                .send(Outbound::Plain(Message::Text(json.into())))
+                                .await;
                         }
                     }
                     Ok(other) => {
@@ -437,7 +546,9 @@ async fn handle_connection(
                         })
                         .to_json()
                         {
-                            let _ = out_tx.send(Message::Text(json.into())).await;
+                            let _ = out_tx
+                                .send(Outbound::Plain(Message::Text(json.into())))
+                                .await;
                         }
                     }
                 },
@@ -453,7 +564,7 @@ async fn handle_connection(
                     }
                 },
                 Ok(Message::Ping(payload)) => {
-                    let _ = out_tx.send(Message::Pong(payload)).await;
+                    let _ = out_tx.send(Outbound::Plain(Message::Pong(payload))).await;
                 }
                 Ok(Message::Close(_)) => {
                     info!(%peer_addr, client_id, "Satellite sent WebSocket close");
@@ -676,6 +787,7 @@ mod tests {
             device_id: "echo-test".to_string(),
             muted: false,
             accepts_downlink_24k: false,
+            features: Vec::new(),
             audio_format: AudioFormat::default(),
         };
         ws.send(Message::Text(hello.to_json().unwrap().into()))
