@@ -296,14 +296,10 @@ pub async fn run_doctor(
     if active.contains(&BackendKind::MuseGadgetCall) {
         let state_dir = config.resolve_muse_gadget_state_dir();
         match crate::backends::muse_gadget::load_pairing_state(&state_dir) {
-            Ok((_, pairing)) => report.push(
+            Ok(_) => report.push(
                 "muse-gadget",
                 CheckStatus::Ok,
-                format!(
-                    "{} (paired node_id={})",
-                    state_dir.display(),
-                    pairing.node_id
-                ),
+                "pairing files readable and private (offline; tokens not tested)",
             ),
             Err(err) => report.push(
                 "muse-gadget",

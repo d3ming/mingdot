@@ -194,3 +194,29 @@ open so conversation pauses preserve the echo-canceller reference.
 | `musegadget pair` exits with `org.bluez.Error.Busy` | Bluetooth adapter was still initializing right after `systemctl restart bluetooth`. Wait 2 seconds and run `musegadget pair` again. |
 | `dotdot doctor` reports `Muse Gadget not paired` | Check `backends.muse_gadget_call.state_dir` points to the directory containing `identity.json` and `pairing.json`. |
 | Muse triggers on its own voice | Echo Dot's `call.sock` provides hardware AEC so `half_duplex = false` allows barge-in. If your room echoes heavily, set `half_duplex = true` under `[backends.muse_gadget_call]`. |
+
+### Token rotation and recovery
+
+Keep the configured state directory owner-only and its credential files private.
+The production bridge is the sole refresh client for its active pairing. Stop
+other consumers before handing over ownership. A filesystem copy is a snapshot
+of rotating credentials, including after a successful handover. Do not run an
+SDK service or a test call against a copy of the same active pairing.
+
+`dotdot doctor` checks the local pairing files offline. It cannot validate
+the tokens and never refreshes them. The production bridge uses the pairing's
+stored SDK node ID for refresh. If discovery returns 401, it takes the SDK
+owner lock in the canonical store, checks for a newer pair, and only rotates
+if needed. It syncs a private staged file and atomically installs the new
+pair before using it. A 401 from refresh leaves the original pairing file
+in place and reports that pairing is required.
+
+A transport failure during refresh, an interrupted refresh, or a failed
+write after rotation can leave an owner-only `pairing.pending` marker. The
+bridge avoids another automatic rotation while that marker remains. Keep it
+private and coordinate recovery with the pairing owner. A process can die
+after the server rotates a token and before the local file becomes durable.
+The lock serializes cooperating processes on one store. It cannot make the
+server operation atomic or coordinate refreshes from a separately copied
+store. If recovery needs a new pairing, use the Muse app with a fresh
+owner-only state directory and preserve the existing store until verification.

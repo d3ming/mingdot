@@ -571,12 +571,6 @@ pub struct MuseIdentity {
     pub mac: String,
 }
 
-impl MuseIdentity {
-    pub fn device_id(&self) -> String {
-        format!("hatch-link:{}", self.mac)
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MusePairing {
     pub access_token: String,
@@ -598,6 +592,17 @@ pub struct MusePairing {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
+fn valid_paired_node_id(value: &str) -> bool {
+    value.split_once('-').is_some_and(|(prefix, suffix)| {
+        !prefix.is_empty()
+            && prefix.bytes().all(|byte| byte.is_ascii_lowercase())
+            && suffix.len() == 6
+            && suffix
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct MuseVmInfo {
     pub vm_id: String,
@@ -607,24 +612,30 @@ pub struct MuseVmInfo {
 }
 
 pub fn load_pairing_state(state_dir: &Path) -> Result<(MuseIdentity, MusePairing), BackendError> {
-    let ident_path = state_dir.join("identity.json");
-    let pairing_path = state_dir.join("pairing.json");
-    let ident_raw = std::fs::read_to_string(&ident_path).map_err(|_| {
-        BackendError::Auth(format!(
-            "Muse Gadget not paired ({} missing); pair with Muse app first",
-            ident_path.display()
-        ))
+    let metadata = std::fs::metadata(state_dir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            BackendError::Auth("Muse Gadget is not paired; pair with the Muse app first".into())
+        } else {
+            credential_store_error("inspect directory", &err)
+        }
     })?;
-    let pairing_raw = std::fs::read_to_string(&pairing_path).map_err(|_| {
-        BackendError::Auth(format!(
-            "Muse Gadget not paired ({} missing); pair with Muse app first",
-            pairing_path.display()
-        ))
-    })?;
-    let identity: MuseIdentity = serde_json::from_str(&ident_raw)
-        .map_err(|e| BackendError::Auth(format!("invalid {}: {e}", ident_path.display())))?;
-    let pairing: MusePairing = serde_json::from_str(&pairing_raw)
-        .map_err(|e| BackendError::Auth(format!("invalid {}: {e}", pairing_path.display())))?;
+    require_private(&metadata, true)
+        .map_err(|err| credential_store_error("inspect directory", &err))?;
+    let read = |name: &'static str| {
+        read_private_file(&state_dir.join(name)).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                BackendError::Auth(format!(
+                    "Muse Gadget is not paired ({name} missing); pair with the Muse app first"
+                ))
+            } else {
+                credential_store_error("read credentials", &err)
+            }
+        })
+    };
+    let identity: MuseIdentity = serde_json::from_str(&read("identity.json")?)
+        .map_err(|_| BackendError::Auth("invalid Muse identity file".into()))?;
+    let pairing: MusePairing = serde_json::from_str(&read("pairing.json")?)
+        .map_err(|_| BackendError::Auth("invalid Muse pairing file".into()))?;
     if pairing.access_token.trim().is_empty() || pairing.node_id.trim().is_empty() {
         return Err(BackendError::Auth(
             "Muse pairing.json is missing access_token or node_id; pair again".to_string(),
@@ -633,21 +644,50 @@ pub fn load_pairing_state(state_dir: &Path) -> Result<(MuseIdentity, MusePairing
     Ok((identity, pairing))
 }
 
+fn require_private(metadata: &std::fs::Metadata, directory: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let expected_type = if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    // SAFETY: geteuid has no preconditions and does not use pointers.
+    let owner = unsafe { libc::geteuid() };
+    if !expected_type || metadata.uid() != owner || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+fn read_private_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    require_private(&file.metadata()?, false)?;
+    let mut value = String::new();
+    file.read_to_string(&mut value)?;
+    Ok(value)
+}
+
 fn load_sdk_token(
     config: &AppConfig,
     dotenv_path: Option<&Path>,
     state_dir: &Path,
-) -> Option<String> {
+) -> Result<Option<String>, BackendError> {
     if let Some(tok) =
         resolve_optional_secret(&config.backends.muse_gadget_call.sdk_token_env, dotenv_path)
     {
-        return Some(tok);
+        return Ok(Some(tok));
     }
-    let path = state_dir.join("sdk_token");
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    match read_private_file(&state_dir.join("sdk_token")) {
+        Ok(token) => Ok(Some(token.trim().to_string()).filter(|value| !value.is_empty())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(credential_store_error("read SDK token", &err)),
+    }
 }
 
 fn api_root(pairing: &MusePairing) -> String {
@@ -659,49 +699,167 @@ fn api_root(pairing: &MusePairing) -> String {
     }
 }
 
-pub async fn fetch_vms_with_refresh(
+async fn fetch_vms_with_refresh(
     http: &reqwest::Client,
     state_dir: &Path,
-    identity: &MuseIdentity,
-    pairing: &mut MusePairing,
     sdk_token: Option<&str>,
-) -> Result<Vec<MuseVmInfo>, BackendError> {
-    let root = api_root(pairing);
-    match fetch_vms_once(http, &root, &pairing.access_token).await {
-        Ok((vms, 200)) => Ok(vms),
-        Ok((_, 401)) => {
-            if pairing.refresh_token.trim().is_empty() {
-                return Err(BackendError::Auth(
-                    "Muse device token expired and no refresh_token available; pair again".into(),
-                ));
-            }
-            info!("Muse device token rejected (401); refreshing via /device_token/refresh");
-            let refreshed = refresh_device_token(
-                http,
-                &root,
-                &pairing.refresh_token,
-                &identity.device_id(),
-                sdk_token,
-            )
-            .await?;
-            pairing.access_token = refreshed.0;
-            pairing.refresh_token = refreshed.1;
-            if let Err(err) = save_pairing_atomic(state_dir, pairing) {
-                warn!(%err, "Failed to persist refreshed Muse pairing tokens");
-            }
-            let (vms, status) = fetch_vms_once(http, &root, &pairing.access_token).await?;
-            if status != 200 {
-                return Err(BackendError::Auth(format!(
-                    "Muse /fetch_vms returned HTTP {status} after token refresh"
-                )));
-            }
-            Ok(vms)
+    root_for: impl Fn(&MusePairing) -> String,
+) -> Result<(MuseIdentity, MusePairing, Vec<MuseVmInfo>), BackendError> {
+    let state_dir = state_dir.canonicalize().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            BackendError::Auth("Muse Gadget is not paired; pair with the Muse app first".into())
+        } else {
+            credential_store_error("open directory", &err)
         }
-        Ok((_, status)) => Err(BackendError::Unavailable(format!(
-            "Muse /fetch_vms returned HTTP {status}"
-        ))),
-        Err(err) => Err(err),
+    })?;
+    let (mut identity, mut pairing) = load_pairing_state(&state_dir)?;
+    let mut root = root_for(&pairing);
+    let (vms, status) = fetch_vms_once(http, &root, &pairing.access_token).await?;
+    match status {
+        200 => return Ok((identity, pairing, vms)),
+        401 => {}
+        _ => return Err(discovery_error(status)),
     }
+
+    // Use the Linux SDK owner lock on a stable inode, separate from the rotated file.
+    let _lock = lock_pairing(&state_dir).await?;
+    let (stored_identity, stored_pairing) = load_pairing_state(&state_dir)?;
+    let changed = stored_identity.mac != identity.mac
+        || stored_pairing.node_id != pairing.node_id
+        || stored_pairing.access_token != pairing.access_token
+        || stored_pairing.refresh_token != pairing.refresh_token
+        || root_for(&stored_pairing) != root;
+    identity = stored_identity;
+    pairing = stored_pairing;
+    root = root_for(&pairing);
+    if changed {
+        let (vms, status) = fetch_vms_once(http, &root, &pairing.access_token).await?;
+        match status {
+            200 => return Ok((identity, pairing, vms)),
+            401 => {}
+            _ => return Err(discovery_error(status)),
+        }
+    }
+    if pairing.refresh_token.trim().is_empty() {
+        return Err(BackendError::Auth(
+            "Muse device token expired and no refresh token is available; pair again".into(),
+        ));
+    }
+
+    // The Linux SDK sends the node ID stored with these tokens, not a MAC-derived device ID.
+    if !valid_paired_node_id(&pairing.node_id) {
+        return Err(BackendError::Auth(
+            "Muse pairing has no valid SDK node ID; pair again".into(),
+        ));
+    }
+
+    // Check the local destination before asking the provider to rotate a usable token.
+    let mut pending = PairingWrite::prepare(&state_dir)
+        .map_err(|err| credential_store_error("prepare rotation", &err))?;
+    info!("Muse device token rejected (401); refreshing via /device_token/refresh");
+    // Cancellation while the request is in flight is ambiguous too.
+    pending.preserve_pending = true;
+    let (access, refresh) = match refresh_device_token(
+        http,
+        &root,
+        &pairing.refresh_token,
+        &pairing.node_id,
+        sdk_token,
+    )
+    .await
+    {
+        Ok(tokens) => tokens,
+        Err(RefreshFailure::Unauthorized) => {
+            pending.preserve_pending = false;
+            return Err(BackendError::Auth(
+                "Muse refresh token rejected (401); device must be paired again".into(),
+            ));
+        }
+        Err(RefreshFailure::Rejected(status)) => {
+            pending.preserve_pending = false;
+            return Err(BackendError::Unavailable(format!(
+                "Muse token refresh HTTP {status}"
+            )));
+        }
+        Err(RefreshFailure::Ambiguous(reason)) => {
+            warn!(
+                reason,
+                "Muse token rotation outcome is unknown; private recovery required"
+            );
+            return Err(BackendError::Unavailable(
+                "Muse token refresh could not be confirmed; see the private bridge log".into(),
+            ));
+        }
+    };
+    pairing.access_token = access;
+    pairing.refresh_token = refresh;
+    pending
+        .persist(&pairing)
+        .map_err(|err| credential_store_error("persist rotation", &err))?;
+    let (vms, status) = fetch_vms_once(http, &root, &pairing.access_token).await?;
+    if status != 200 {
+        return Err(discovery_error(status));
+    }
+    Ok((identity, pairing, vms))
+}
+
+fn discovery_error(status: u16) -> BackendError {
+    if status == 401 {
+        BackendError::Auth("Muse device token rejected after refresh".into())
+    } else {
+        BackendError::Unavailable(format!("Muse /fetch_vms returned HTTP {status}"))
+    }
+}
+
+fn credential_store_error(operation: &'static str, err: &std::io::Error) -> BackendError {
+    // The service log is private. Do not send filesystem details to the satellite.
+    warn!(operation, kind = ?err.kind(), "Muse pairing store failure");
+    BackendError::Unavailable(
+        "Muse credential store unavailable; see the private bridge log".into(),
+    )
+}
+
+async fn lock_pairing(state_dir: &Path) -> Result<std::fs::File, BackendError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(state_dir.join(".owner.lock"))
+        .map_err(|err| credential_store_error("open rotation lock", &err))?;
+    let metadata = lock
+        .metadata()
+        .map_err(|err| credential_store_error("inspect rotation lock", &err))?;
+    require_private(&metadata, false)
+        .map_err(|err| credential_store_error("inspect rotation lock", &err))?;
+
+    // Nonblocking flock keeps waiters cancellable and covers other bridge processes and path aliases.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        // SAFETY: lock owns this descriptor for the entirety of the lock lifetime.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(lock);
+        }
+        let err = std::io::Error::last_os_error();
+        match err.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            _ => return Err(credential_store_error("acquire rotation lock", &err)),
+        }
+    }
+}
+
+fn muse_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .retry(reqwest::retry::never())
+        .build()
+        .expect("construct Muse HTTP client")
 }
 
 async fn fetch_vms_once(
@@ -721,7 +879,12 @@ async fn fetch_vms_once(
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| BackendError::Unavailable(format!("Muse /fetch_vms request failed: {e}")))?;
+        .map_err(|e| {
+            BackendError::Unavailable(format!(
+                "Muse /fetch_vms request failed: {}",
+                e.without_url()
+            ))
+        })?;
 
     let status = resp.status().as_u16();
     if status != 200 {
@@ -771,13 +934,19 @@ async fn fetch_vms_once(
     Ok((vms, status))
 }
 
+enum RefreshFailure {
+    Unauthorized,
+    Rejected(reqwest::StatusCode),
+    Ambiguous(&'static str),
+}
+
 async fn refresh_device_token(
     http: &reqwest::Client,
     root: &str,
     refresh_token: &str,
     device_id: &str,
     sdk_token: Option<&str>,
-) -> Result<(String, String), BackendError> {
+) -> Result<(String, String), RefreshFailure> {
     let raw_refresh = refresh_token
         .rsplit_once(':')
         .map(|(_, tail)| tail)
@@ -800,23 +969,22 @@ async fn refresh_device_token(
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| BackendError::Unavailable(format!("Muse token refresh failed: {e}")))?;
+        .map_err(|_| RefreshFailure::Ambiguous("Muse token refresh transport failed"))?;
 
-    if resp.status().as_u16() == 401 {
-        return Err(BackendError::Auth(
-            "Muse refresh token rejected (401); device must be paired again".into(),
-        ));
-    }
-    if !resp.status().is_success() {
-        return Err(BackendError::Unavailable(format!(
-            "Muse token refresh HTTP {}",
-            resp.status()
-        )));
+    match resp.status() {
+        reqwest::StatusCode::UNAUTHORIZED => return Err(RefreshFailure::Unauthorized),
+        status if status.is_server_error() => {
+            return Err(RefreshFailure::Ambiguous(
+                "Muse token refresh returned a server error",
+            ));
+        }
+        status if !status.is_success() => return Err(RefreshFailure::Rejected(status)),
+        _ => {}
     }
     let raw: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| BackendError::Runtime(format!("invalid token refresh JSON: {e}")))?;
+        .map_err(|_| RefreshFailure::Ambiguous("invalid token refresh response"))?;
     let payload = raw.get("payload").filter(|v| v.is_object()).unwrap_or(&raw);
     let access = payload
         .get("access_token")
@@ -829,33 +997,60 @@ async fn refresh_device_token(
         .unwrap_or_default()
         .to_string();
     if access.is_empty() || refresh.is_empty() {
-        return Err(BackendError::Auth(
-            "Muse token refresh response missing access_token/refresh_token".into(),
+        return Err(RefreshFailure::Ambiguous(
+            "token refresh response missing tokens",
         ));
     }
     Ok((access, refresh))
 }
 
-fn save_pairing_atomic(state_dir: &Path, pairing: &MusePairing) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+struct PairingWrite {
+    directory: std::fs::File,
+    pending: PathBuf,
+    destination: PathBuf,
+    file: std::fs::File,
+    preserve_pending: bool,
+}
 
-    let tmp = state_dir.join(format!("pairing.{}.tmp", Uuid::new_v4()));
-    let final_path = state_dir.join("pairing.json");
-    let bytes = serde_json::to_vec_pretty(pairing)?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    if let Err(err) = file
-        .write_all(&bytes)
-        .and_then(|_| std::fs::rename(&tmp, final_path))
-    {
-        let _ = std::fs::remove_file(tmp);
-        return Err(err.into());
+impl PairingWrite {
+    fn prepare(state_dir: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let directory = std::fs::File::open(state_dir)?;
+        let pending = state_dir.join("pairing.pending");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&pending)?;
+        let prepared = Self {
+            directory,
+            pending,
+            destination: state_dir.join("pairing.json"),
+            file,
+            preserve_pending: false,
+        };
+        prepared.file.sync_all()?;
+        prepared.directory.sync_all()?;
+        Ok(prepared)
     }
-    Ok(())
+
+    fn persist(mut self, pairing: &MusePairing) -> std::io::Result<()> {
+        // A successful remote rotation may have invalidated the prior pair. Keep
+        // the private marker on failure to stop another rotation on stale data.
+        self.preserve_pending = true;
+        serde_json::to_writer_pretty(&mut self.file, pairing)?;
+        self.file.sync_all()?;
+        std::fs::rename(&self.pending, &self.destination)?;
+        self.directory.sync_all()
+    }
+}
+
+impl Drop for PairingWrite {
+    fn drop(&mut self) {
+        if !self.preserve_pending {
+            let _ = std::fs::remove_file(&self.pending);
+        }
+    }
 }
 
 fn select_vm<'a>(
@@ -1013,7 +1208,7 @@ impl MuseGadgetBackend {
         Self {
             config,
             dotenv_path,
-            http: reqwest::Client::new(),
+            http: muse_http_client(),
             inner: Arc::new(Mutex::new(Inner {
                 events: None,
                 active: None,
@@ -1198,13 +1393,7 @@ impl VoiceBackend for MuseGadgetBackend {
         Box::pin(async move {
             let state_dir = self.config.resolve_muse_gadget_state_dir();
             match load_pairing_state(&state_dir) {
-                Ok((_, pairing)) => {
-                    info!(
-                        node_id = %pairing.node_id,
-                        state_dir = %state_dir.display(),
-                        "Muse Gadget API backend ready"
-                    );
-                }
+                Ok(_) => info!("Muse Gadget API backend ready"),
                 Err(err) => {
                     warn!(%err, "Muse Gadget credentials not paired yet; bridge will report auth_required on trigger");
                 }
@@ -1226,17 +1415,10 @@ impl VoiceBackend for MuseGadgetBackend {
             }
 
             let state_dir = self.config.resolve_muse_gadget_state_dir();
-            let (identity, mut pairing) = load_pairing_state(&state_dir)?;
-            let sdk_token = load_sdk_token(&self.config, self.dotenv_path.as_deref(), &state_dir);
-
-            let vms = fetch_vms_with_refresh(
-                &self.http,
-                &state_dir,
-                &identity,
-                &mut pairing,
-                sdk_token.as_deref(),
-            )
-            .await?;
+            let sdk_token = load_sdk_token(&self.config, self.dotenv_path.as_deref(), &state_dir)?;
+            let (_, pairing, vms) =
+                fetch_vms_with_refresh(&self.http, &state_dir, sdk_token.as_deref(), api_root)
+                    .await?;
 
             let cfg = self.config.backends.muse_gadget_call.clone();
             let vm = select_vm(&vms, &cfg.vm_id, &pairing.preferred_vm_id)?.clone();
@@ -2103,3 +2285,6 @@ mod tests {
             .expect("stop_call");
     }
 }
+
+#[cfg(test)]
+mod rotation_tests;
