@@ -43,6 +43,9 @@ Follow [the Echo Show 5 setup guide](docs/ECHO-SHOW-5-SETUP.md) to unlock a
 install **TECHO5** straight from TWRP for Home Assistant voice + touchscreen
 dashboard support. See also [the Cronos evaluation spec](docs/issues/echo-show-5-cronos.md).
 
+See [Desk markets and Fluent cameras](docs/SHOW-DESK.md) for the optional
+quote feed and four-camera view on the Mingdot desk build.
+
 ## Upstream dotdot
 
 [![CI](https://github.com/buddyh/dotdot/actions/workflows/ci.yml/badge.svg)](https://github.com/buddyh/dotdot/actions/workflows/ci.yml)

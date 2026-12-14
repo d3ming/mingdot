@@ -140,3 +140,10 @@ sherpa_lib_path = ""
 [gaoming]
 # See docs/GAOMING.md for private runtime provisioning and activation.
 enabled = false
+
+# Optional Show desk data. Set APCA_API_KEY_ID and APCA_API_SECRET_KEY
+# on the bridge host only, via its environment or private dotenv file.
+[markets]
+enabled = false
+tickers = ["SPY", "QQQ", "SMH"]
+feed = "iex" # or "sip" with the corresponding real-time data entitlement

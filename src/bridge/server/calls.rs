@@ -172,6 +172,10 @@ enum CallPhase {
 }
 
 impl BridgeState {
+    pub(super) fn display_idle(&self) -> bool {
+        self.call.is_none() && self.preflight.is_none() && !self.shutting_down
+    }
+
     pub(super) fn state_for(&self, client_id: u64) -> SessionState {
         if let Some(pending) = &self.preflight
             && pending.client_id == client_id

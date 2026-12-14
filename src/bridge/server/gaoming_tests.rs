@@ -212,10 +212,20 @@ async fn launch_config(
     launch_with_deadline(config, services, legacy_events, CLIENT_READ_DEADLINE).await
 }
 async fn launch_with_deadline(
+    config: AppConfig,
+    services: Arc<MockServices>,
+    legacy_events: bool,
+    read_deadline: Duration,
+) -> (Arc<MockMuse>, SocketAddr, oneshot::Sender<()>) {
+    launch_with_feed(config, services, legacy_events, read_deadline, None).await
+}
+
+async fn launch_with_feed(
     mut config: AppConfig,
     services: Arc<MockServices>,
     legacy_events: bool,
     read_deadline: Duration,
+    feed: Option<markets::Feed>,
 ) -> (Arc<MockMuse>, SocketAddr, oneshot::Sender<()>) {
     config.bridge.backend = BackendKind::MuseGadgetCall;
     config.backends.muse_gadget_call.thread_id = "mock-side-thread".into();
@@ -225,6 +235,7 @@ async fn launch_with_deadline(
     });
     let mut bridge = BridgeServer::new(config, "local-test".into(), muse.clone());
     bridge.gaoming_override = Some(services);
+    bridge.markets = feed;
     bridge.read_deadline = read_deadline;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -1736,4 +1747,46 @@ async fn show_interrupt_mid_reply_accepts_next_turn_on_same_call() {
     state(&mut show, SessionState::Idle).await;
     assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
     shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn desk_frames_are_opt_in_latest_only_and_deferred_through_calls() {
+    let feed = markets::Feed::default();
+    let (_, address, stop) = launch_with_feed(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+        CLIENT_READ_DEADLINE,
+        Some(feed.clone()),
+    )
+    .await;
+    let mut legacy = client(address).await;
+    let mut show = connect_with_features(
+        address,
+        "screen",
+        false,
+        false,
+        "local-test",
+        &["desk_markets_v1"],
+    )
+    .await;
+    let first = r#"{"type":"desk_markets","session":"PRE"}"#;
+    feed.publish(first.into());
+    assert!(matches!(receive(&mut show).await,Message::Text(msg) if msg.as_str()==first));
+    ping(&mut legacy, 1.0).await;
+    trigger(&mut show, TriggerAction::Start).await;
+    state(&mut show, SessionState::Connecting).await;
+    state(&mut show, SessionState::Listening).await;
+    let last = r#"{"type":"desk_markets","session":"AH"}"#;
+    feed.publish("obsolete".into());
+    feed.publish(last.into());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    frame(&mut show, &[41; FRAME_BYTES]).await;
+    expect_audio(&mut show, AudioFrameKind::Downlink, &[41; FRAME_BYTES]).await;
+    ping(&mut show, 2.0).await;
+    trigger(&mut show, TriggerAction::Stop).await;
+    state(&mut show, SessionState::Idle).await;
+    assert!(matches!(receive(&mut show).await,Message::Text(msg) if msg.as_str()==last));
+    ping(&mut legacy, 3.0).await;
+    stop.send(()).unwrap();
 }

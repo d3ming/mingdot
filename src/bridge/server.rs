@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use super::markets;
 use anyhow::{Context, Result};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -125,6 +126,7 @@ impl Outbound {
 }
 
 struct SharedState {
+    markets: Option<markets::Feed>,
     config: AppConfig,
     default_backend_kind: BackendKind,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
@@ -177,6 +179,7 @@ fn downlink_frame(pcm: Vec<u8>, native_muse: bool, supports_24k: bool, seq: u32)
 }
 
 pub struct BridgeServer {
+    markets: Option<markets::Feed>,
     state: Arc<Mutex<BridgeState>>,
     enrolled_devices: Arc<Vec<EnrolledDevice>>,
     config: AppConfig,
@@ -192,6 +195,7 @@ impl BridgeServer {
         let mut backends = HashMap::new();
         backends.insert(config.bridge.backend, backend);
         Self {
+            markets: None,
             state: Arc::default(),
             enrolled_devices: Arc::default(),
             config,
@@ -209,6 +213,7 @@ impl BridgeServer {
         backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
     ) -> Self {
         Self {
+            markets: None,
             state: Arc::default(),
             enrolled_devices: Arc::default(),
             config,
@@ -218,6 +223,12 @@ impl BridgeServer {
             #[cfg(test)]
             gaoming_override: None,
         }
+    }
+
+    /// The worker owns its network runtime and keeps only the newest display state.
+    pub fn with_markets(mut self, dotenv: Option<&std::path::Path>) -> Self {
+        self.markets = markets::spawn(&self.config.markets, dotenv);
+        self
     }
 
     /// Load optional per-device credentials without affecting the shared voice bearer.
@@ -302,6 +313,7 @@ impl BridgeServer {
             None
         };
         let shared = Arc::new(SharedState {
+            markets: self.markets,
             config: self.config.clone(),
             default_backend_kind,
             backends: self.backends.clone(),
@@ -443,12 +455,34 @@ async fn handle_connection(
         }
     };
 
+    let display_enabled = AtomicBool::new(false);
     let writer = async {
-        while let Some(msg) = out_rx.recv().await {
-            if let Some(message) = msg.into_message()
-                && ws_sink.send(message).await.is_err()
-            {
-                break;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last = None;
+        loop {
+            tokio::select! {
+                biased;
+                msg = out_rx.recv() => {
+                    let Some(msg) = msg else { break };
+                    if let Some(message) = msg.into_message()
+                        && ws_sink.send(message).await.is_err() { break; }
+                }
+                _ = tick.tick(), if shared.markets.is_some() => {
+                    // Never enqueue display traffic on the audio/control lane. Skip
+                    // contention, call setup and active calls. One nonwaiting poll
+                    // only: a pending socket flush can ride the next normal write.
+                    if display_enabled.load(Ordering::Relaxed)
+                        && let Some(feed) = &shared.markets
+                        && let Some(frame) = feed.newer_than(last.as_ref())
+                        && shared.state.try_lock().is_ok_and(|s| s.display_idle())
+                        && out_rx.is_empty()
+                    {
+                        let message = Message::Text(frame.as_ref().into());
+                        if matches!(ws_sink.send(message).now_or_never(), Some(Err(_))) { break; }
+                        last = Some(frame);
+                    }
+                }
             }
         }
         let _ = ws_sink.close().await;
@@ -559,6 +593,11 @@ async fn handle_connection(
                             let _ = out_tx
                                 .send(Outbound::Plain(Message::Text(json.into())))
                                 .await;
+                            display_enabled.store(
+                                protocol_version == PROTOCOL_VERSION
+                                    && features.iter().any(|f| f == "desk_markets_v1"),
+                                Ordering::Relaxed,
+                            );
                         }
                     }
                     Ok(ControlMessage::ReplyInterrupt {

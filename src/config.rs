@@ -453,9 +453,27 @@ impl Default for DeployConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MarketsConfig {
+    pub enabled: bool,
+    pub tickers: Vec<String>,
+    pub feed: String,
+}
+impl Default for MarketsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tickers: ["SPY", "QQQ", "SMH"].map(String::from).into(),
+            feed: "iex".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
+    pub markets: MarketsConfig,
     pub bridge: BridgeConfig,
     #[serde(alias = "selene_api", alias = "fast_path")]
     pub gaoming: GaomingConfig,

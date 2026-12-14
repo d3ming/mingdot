@@ -271,7 +271,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let token = cfg.resolve_bridge_token(dotenv_path.as_deref())?;
             let backends = create_backends(&cfg, dotenv_path.clone());
             let server = BridgeServer::new_routed(cfg, token, backends)
-                .enroll_local_devices(dotenv_path.as_deref())?;
+                .enroll_local_devices(dotenv_path.as_deref())?
+                .with_markets(dotenv_path.as_deref());
             server.run().await?;
             Ok(ExitCode::SUCCESS)
         }
