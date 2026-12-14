@@ -155,10 +155,14 @@ impl BridgeState {
                 self.send_state(owner, state, reason);
             }
             BackendEvent::DownlinkPcm(pcm) | BackendEvent::DownlinkPcm24k(pcm) => {
-                if compute_pcm16_rms(&pcm) >= ACTIVITY_RMS_THRESHOLD {
+                let rms = compute_pcm16_rms(&pcm);
+                if rms >= ACTIVITY_RMS_THRESHOLD {
                     call.last_activity = Instant::now();
                 }
                 if let Some(client) = self.clients.get(&owner) {
+                    if is_echo_show(client.device_id.as_deref()) && rms < 15.0 {
+                        return;
+                    }
                     let frame =
                         downlink_frame(pcm, native, client.accepts_downlink_24k, self.downlink_seq);
                     if let Err(err) = client.tx.try_send(Message::Binary(frame.encode().into())) {
