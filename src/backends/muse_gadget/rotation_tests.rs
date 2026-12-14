@@ -32,6 +32,7 @@ fn fixture_store() -> tempfile::TempDir {
 
 struct FixtureProvider {
     origin: String,
+    gets: Arc<AtomicUsize>,
     stale_gets: Arc<AtomicUsize>,
     refreshes: Arc<AtomicUsize>,
     task: JoinHandle<()>,
@@ -55,6 +56,8 @@ impl FixtureProvider {
     async fn start(store: PathBuf, outcome: RefreshReply) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
+        let gets = Arc::new(AtomicUsize::new(0));
+        let all_gets = gets.clone();
         let stale_gets = Arc::new(AtomicUsize::default());
         let refreshes = Arc::new(AtomicUsize::default());
         let network_stale = stale_gets.clone();
@@ -85,6 +88,7 @@ impl FixtureProvider {
                 socket.read_exact(&mut input).await.unwrap();
                 let (status, output) = match path.as_str() {
                     "GET /fetch_vms HTTP/1.1" => {
+                        all_gets.fetch_add(1, Ordering::Relaxed);
                         assert_eq!(headers["x-api-version"], "1.0.0");
                         match headers["authorization"].as_str() {
                             "Bearer fixture-old" => {
@@ -151,6 +155,7 @@ impl FixtureProvider {
         });
         Self {
             origin,
+            gets,
             stale_gets,
             refreshes,
             task,
@@ -158,9 +163,13 @@ impl FixtureProvider {
     }
 
     async fn discover(&self, path: &Path) -> Result<Vec<MuseVmInfo>, BackendError> {
-        fetch_vms_with_refresh(&muse_http_client(), path, Some("fixture-sdk"), |_| {
-            self.origin.clone()
-        })
+        fetch_vms_with_refresh(
+            &muse_http_client(),
+            path,
+            Some("fixture-sdk"),
+            |_| self.origin.clone(),
+            &mut None,
+        )
         .await
         .map(|(_, _, vms)| vms)
     }
@@ -292,3 +301,5 @@ fn requires_exact_sdk_node_id_shape() {
         assert!(!valid_paired_node_id(value));
     }
 }
+
+mod standby;

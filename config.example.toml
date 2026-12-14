@@ -86,6 +86,9 @@ speaking_rms_threshold = 300.0
 speaking_hold_ms = 350
 # Muse hangs up after this much mutual silence. Set to 0 to disable.
 silence_timeout_sec = 20
+# Keep one handshaken Muse connection ready while a satellite is connected, so a
+# wake skips VM discovery and the Noise handshake. Set to false to connect per wake.
+warm_transport = true
 
 [backends.modular_pipeline]
 vad_rms_threshold = 450.0

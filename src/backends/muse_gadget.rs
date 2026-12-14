@@ -9,7 +9,7 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -704,6 +704,7 @@ async fn fetch_vms_with_refresh(
     state_dir: &Path,
     sdk_token: Option<&str>,
     root_for: impl Fn(&MusePairing) -> String,
+    rejected: &mut Option<CredentialKey>,
 ) -> Result<(MuseIdentity, MusePairing, Vec<MuseVmInfo>), BackendError> {
     let state_dir = state_dir.canonicalize().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -771,6 +772,8 @@ async fn fetch_vms_with_refresh(
         Ok(tokens) => tokens,
         Err(RefreshFailure::Unauthorized) => {
             pending.preserve_pending = false;
+            // Remember the dead pair so later wakes do not present it again (S8).
+            *rejected = Some(CredentialKey::new(&pairing, root, sdk_token));
             return Err(BackendError::Auth(
                 "Muse refresh token rejected (401); device must be paired again".into(),
             ));
@@ -1189,46 +1192,310 @@ struct ActiveCall {
     task: JoinHandle<()>,
 }
 
+mod warm;
+use warm::{CallEndedGuard, WarmHandle, WarmTuning};
+
 struct Inner {
+    warm: Option<WarmHandle>,
     events: Option<mpsc::Sender<BackendEvent>>,
     active: Option<ActiveCall>,
 }
 
-pub struct MuseGadgetBackend {
-    config: AppConfig,
-    dotenv_path: Option<PathBuf>,
-    http: reqwest::Client,
-    inner: Arc<Mutex<Inner>>,
-    call_active_flag: Arc<AtomicBool>,
-    muted_flag: Arc<AtomicBool>,
+type MuseWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// A long-lived connection still needs periodic validation of its access token.
+const DISCOVERY_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+
+fn ms(since: Instant) -> u64 {
+    since.elapsed().as_millis() as u64
 }
 
-impl MuseGadgetBackend {
-    pub fn new(config: AppConfig, dotenv_path: Option<PathBuf>) -> Self {
+/// Where the backend reaches Muse. Only tests point these elsewhere: the SDK
+/// sends the VM bearer token to its own ingress only.
+struct MuseEndpoints {
+    api_root: Option<String>,
+    noise_url: String,
+}
+
+impl Default for MuseEndpoints {
+    fn default() -> Self {
         Self {
-            config,
-            dotenv_path,
-            http: muse_http_client(),
-            inner: Arc::new(Mutex::new(Inner {
-                events: None,
-                active: None,
-            })),
-            call_active_flag: Arc::new(AtomicBool::new(false)),
-            muted_flag: Arc::new(AtomicBool::new(false)),
+            api_root: None,
+            noise_url: format!("wss://{DEFAULT_NOISE_HOST}/v1/noise"),
         }
     }
 }
 
+/// The private credentials a discovery was made with. Any change (re-pair,
+/// rotation, new SDK token) invalidates what was derived from them.
+#[derive(Clone, PartialEq, Eq)]
+struct CredentialKey {
+    access_token: String,
+    refresh_token: String,
+    node_id: String,
+    api_root: String,
+    preferred_vm_id: String,
+    sdk_token: Option<String>,
+}
+
+impl CredentialKey {
+    fn new(pairing: &MusePairing, api_root: String, sdk_token: Option<&str>) -> Self {
+        Self {
+            access_token: pairing.access_token.clone(),
+            refresh_token: pairing.refresh_token.clone(),
+            node_id: pairing.node_id.clone(),
+            api_root,
+            preferred_vm_id: pairing.preferred_vm_id.clone(),
+            sdk_token: sdk_token.map(str::to_owned),
+        }
+    }
+}
+
+struct Discovered {
+    key: CredentialKey,
+    vms: Vec<MuseVmInfo>,
+    generation: u64,
+    fetched_at: Instant,
+}
+
+#[derive(Default)]
+struct DiscoveryCache {
+    current: Option<Arc<Discovered>>,
+    /// Credentials whose refresh token the provider already rejected (S8).
+    dead_refresh: Option<CredentialKey>,
+    generations: u64,
+}
+
+fn dead_refresh_error() -> BackendError {
+    BackendError::Auth(
+        "Muse refresh token was already rejected; device must be paired again".into(),
+    )
+}
+
+struct MuseCore {
+    config: AppConfig,
+    dotenv_path: Option<PathBuf>,
+    http: reqwest::Client,
+    endpoints: MuseEndpoints,
+    tuning: WarmTuning,
+    discovery: Mutex<DiscoveryCache>,
+}
+
+impl MuseCore {
+    fn root_for(&self, pairing: &MusePairing) -> String {
+        self.endpoints
+            .api_root
+            .clone()
+            .unwrap_or_else(|| api_root(pairing))
+    }
+
+    /// Local reads only: the store's canonical path and its current credentials.
+    fn credential_key(&self) -> Result<(PathBuf, CredentialKey), BackendError> {
+        let state_dir = self
+            .config
+            .resolve_muse_gadget_state_dir()
+            .canonicalize()
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    BackendError::Auth(
+                        "Muse Gadget is not paired; pair with the Muse app first".into(),
+                    )
+                } else {
+                    credential_store_error("open directory", &err)
+                }
+            })?;
+        let (_, pairing) = load_pairing_state(&state_dir)?;
+        let sdk_token = load_sdk_token(&self.config, self.dotenv_path.as_deref(), &state_dir)?;
+        let key = CredentialKey::new(&pairing, self.root_for(&pairing), sdk_token.as_deref());
+        Ok((state_dir, key))
+    }
+
+    /// The VM list for the current credentials: cached while they are unchanged
+    /// and younger than `max_age`, otherwise fetched (refreshing the token on 401).
+    /// Returns whether it came from the cache.
+    async fn discover(&self, max_age: Duration) -> Result<(Arc<Discovered>, bool), BackendError> {
+        let mut cache = self.discovery.lock().await;
+        let (state_dir, key) = self.credential_key()?;
+        if let Some(dead) = &cache.dead_refresh {
+            if *dead == key {
+                return Err(dead_refresh_error());
+            }
+            info!("Muse credentials changed; forgetting the rejected refresh token");
+            cache.dead_refresh = None;
+        }
+        if let Some(current) = cache
+            .current
+            .as_ref()
+            .filter(|current| current.key == key && current.fetched_at.elapsed() < max_age)
+        {
+            return Ok((current.clone(), true));
+        }
+        cache.current = None;
+        let started = Instant::now();
+        let mut rejected = None;
+        let result = fetch_vms_with_refresh(
+            &self.http,
+            &state_dir,
+            key.sdk_token.as_deref(),
+            |pairing| self.root_for(pairing),
+            &mut rejected,
+        )
+        .await;
+        if rejected.is_some() {
+            cache.dead_refresh = rejected;
+        }
+        let (_, pairing, vms) = result?;
+        cache.generations += 1;
+        let discovered = Arc::new(Discovered {
+            key: CredentialKey::new(&pairing, self.root_for(&pairing), key.sdk_token.as_deref()),
+            vms,
+            generation: cache.generations,
+            fetched_at: Instant::now(),
+        });
+        info!(
+            discovery_ms = ms(started),
+            vms = discovered.vms.len(),
+            "Muse VM list discovered"
+        );
+        cache.current = Some(discovered.clone());
+        Ok((discovered, false))
+    }
+
+    async fn invalidate(&self, generation: u64) {
+        let mut cache = self.discovery.lock().await;
+        if cache
+            .current
+            .as_ref()
+            .is_some_and(|current| current.generation == generation)
+        {
+            cache.current = None;
+        }
+    }
+
+    /// Whether a spare built from `generation` still matches the stored credentials.
+    async fn spare_is_current(&self, generation: u64) -> Result<bool, BackendError> {
+        let cache = self.discovery.lock().await;
+        let (_, key) = self.credential_key()?;
+        if cache.dead_refresh.as_ref() == Some(&key) {
+            return Err(dead_refresh_error());
+        }
+        Ok(cache.current.as_ref().is_some_and(|current| {
+            current.generation == generation
+                && current.key == key
+                && current.fetched_at.elapsed() < DISCOVERY_MAX_AGE
+        }))
+    }
+
+    /// Secure WebSocket plus Noise XX handshake to the selected VM.
+    async fn connect(
+        &self,
+        discovered: &Discovered,
+    ) -> Result<(MuseWs, NoiseSession), BackendError> {
+        let cfg = &self.config.backends.muse_gadget_call;
+        let vm = select_vm(&discovered.vms, &cfg.vm_id, &discovered.key.preferred_vm_id)?;
+        let app_id = if cfg.app_id.trim().is_empty() {
+            "hatch-web"
+        } else {
+            cfg.app_id.as_str()
+        };
+        info!(
+            vm_id = %vm.vm_id,
+            vm_name = %vm.vm_name,
+            noise_host = DEFAULT_NOISE_HOST,
+            "Connecting to Muse Gadget realtime voice API over Noise XX"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            establish_noise_session(
+                &self.endpoints.noise_url,
+                &vm.vm_id,
+                &vm.vm_auth_token,
+                app_id,
+            ),
+        )
+        .await
+        .map_err(|_| BackendError::Unavailable("Muse handshake timed out".into()))?
+        .map_err(|e| BackendError::Unavailable(e.to_string()))
+    }
+}
+
+/// Per-segment latency of one call start, logged so a live run can attribute it.
+struct ConnectTiming {
+    path: &'static str,
+    cached_discovery: bool,
+    discovery_ms: u64,
+    handshake_ms: u64,
+    probe_ms: u64,
+    admission_ms: u64,
+    warm_age_ms: Option<u64>,
+}
+
+pub struct MuseGadgetBackend {
+    core: Arc<MuseCore>,
+    inner: Arc<Mutex<Inner>>,
+    call_active_flag: Arc<AtomicBool>,
+    muted_flag: Arc<AtomicBool>,
+    standby: watch::Sender<bool>,
+}
+
+impl MuseGadgetBackend {
+    pub fn new(config: AppConfig, dotenv_path: Option<PathBuf>) -> Self {
+        Self::with_endpoints(
+            config,
+            dotenv_path,
+            MuseEndpoints::default(),
+            WarmTuning::default(),
+        )
+    }
+
+    fn with_endpoints(
+        config: AppConfig,
+        dotenv_path: Option<PathBuf>,
+        endpoints: MuseEndpoints,
+        tuning: WarmTuning,
+    ) -> Self {
+        Self {
+            core: Arc::new(MuseCore {
+                config,
+                dotenv_path,
+                http: muse_http_client(),
+                endpoints,
+                tuning,
+                discovery: Mutex::new(DiscoveryCache::default()),
+            }),
+            inner: Arc::new(Mutex::new(Inner {
+                events: None,
+                active: None,
+                warm: None,
+            })),
+            call_active_flag: Arc::new(AtomicBool::new(false)),
+            muted_flag: Arc::new(AtomicBool::new(false)),
+            standby: watch::channel(false).0,
+        }
+    }
+}
+
+struct Admitted {
+    generation: u64,
+    ws: MuseWs,
+    noise: NoiseSession,
+    voice_stream_id: i64,
+    call_id: String,
+    started_at: SystemTime,
+    ndjson_buf: Vec<u8>,
+    thread_id: Option<String>,
+}
+
 async fn establish_noise_session(
+    noise_url: &str,
     vm_id: &str,
     vm_auth_token: &str,
     app_id: &str,
-) -> Result<(
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    NoiseSession,
-)> {
-    // The SDK allows only this ingress to receive the VM bearer token.
-    let mut url = Url::parse(&format!("wss://{DEFAULT_NOISE_HOST}/v1/noise"))?;
+) -> Result<(MuseWs, NoiseSession)> {
+    // The SDK allows only its own ingress to receive the VM bearer token;
+    // `MuseEndpoints` changes it in tests only.
+    let mut url = Url::parse(noise_url)?;
     url.query_pairs_mut()
         .append_pair("vm_id", vm_id)
         .append_pair("app_id", app_id);
@@ -1384,6 +1651,172 @@ fn admitted_voice_thread(
     Ok(thread.map(str::to_owned))
 }
 
+/// Opens `/voice/realtime` on a handshaken transport and waits for readiness.
+/// A failed admission may already have reached Muse. Only the preceding
+/// socket probe can safely trigger a cold retry.
+async fn admit_voice_call(
+    mut ws: MuseWs,
+    mut noise: NoiseSession,
+    node_id: &str,
+    requested_thread: &str,
+    generation: u64,
+    ready: Duration,
+) -> Result<Admitted, BackendError> {
+    let call_id = Uuid::new_v4().to_string();
+    let started_at = SystemTime::now();
+    let result = tokio::time::timeout(ready, async {
+        let unavailable = |e: &dyn std::fmt::Display| BackendError::Unavailable(e.to_string());
+        let path = format!("/voice/realtime?call_id={call_id}");
+        let (voice_stream_id, open_frames) = noise
+            .start_stream_request(
+                "POST",
+                &path,
+                vec![Header {
+                    key: "Content-Type".to_string(),
+                    value: "application/x-ndjson; charset=utf-8".to_string(),
+                }],
+            )
+            .map_err(|e| BackendError::Runtime(e.to_string()))?;
+        for f in open_frames {
+            send_live_message(&mut ws, Message::Binary(f.into()))
+                .await
+                .map_err(|e| unavailable(&e))?;
+        }
+
+        // Send admission + end_call_stop capability offer.
+        let mut start_evt = json!({
+            "type": "hatch.voice.call.start",
+            "call_id": call_id,
+            "device_id": node_id,
+            "call_media_type": "audio",
+            "proactive_greeting_enabled": false,
+            "screen": false,
+        });
+        if !requested_thread.is_empty() {
+            start_evt["thread_id"] = json!(requested_thread);
+        }
+        let offer_evt = json!({
+            "type": "hatch.voice.capability.offer",
+            "end_call_stop": 1
+        });
+        let mut init_ndjson = serde_json::to_vec(&start_evt).unwrap_or_default();
+        init_ndjson.push(b'\n');
+        init_ndjson.extend_from_slice(&serde_json::to_vec(&offer_evt).unwrap_or_default());
+        init_ndjson.push(b'\n');
+        for f in noise
+            .encrypt_body_chunk(voice_stream_id, init_ndjson, false)
+            .map_err(|e| BackendError::Runtime(e.to_string()))?
+        {
+            send_live_message(&mut ws, Message::Binary(f.into()))
+                .await
+                .map_err(|e| unavailable(&e))?;
+        }
+
+        // Wait for HTTP 200 response + hatch.voice.session readiness.
+        let mut ndjson_buf = Vec::<u8>::new();
+        let mut http_status: Option<i32> = None;
+        loop {
+            let next_msg = ws.next().await;
+            match next_msg {
+                Some(Ok(Message::Binary(bytes))) => {
+                    let frame = noise
+                        .decrypt_frame(&bytes)
+                        .map_err(|e| BackendError::Runtime(e.to_string()))?;
+                    let Some(frame) = frame else { continue };
+                    if frame.stream_id != voice_stream_id {
+                        continue;
+                    }
+                    match frame.payload {
+                        ServiceFramePayload::Response(resp) => {
+                            http_status = Some(resp.status);
+                            if resp.status != 200 {
+                                return Err(BackendError::Unavailable(format!(
+                                    "Muse /voice/realtime rejected call with HTTP {}",
+                                    resp.status
+                                )));
+                            }
+                            ndjson_buf.extend_from_slice(&resp.body);
+                        }
+                        ServiceFramePayload::BodyChunk(chunk) => {
+                            ndjson_buf.extend_from_slice(&chunk.data);
+                            if chunk.end_body {
+                                return Err(BackendError::Unavailable(
+                                    "Muse /voice/realtime stream closed before readiness".into(),
+                                ));
+                            }
+                        }
+                        ServiceFramePayload::Reset(reset) => {
+                            return Err(BackendError::Unavailable(format!(
+                                "Muse /voice/realtime stream reset (code={}): {}",
+                                reset.code, reset.reason
+                            )));
+                        }
+                        ServiceFramePayload::Request(_) => {}
+                    }
+
+                    while let Some(nl) = ndjson_buf.iter().position(|&b| b == b'\n') {
+                        let line: Vec<u8> = ndjson_buf.drain(..=nl).collect();
+                        let trimmed = std::str::from_utf8(&line).unwrap_or_default().trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(evt) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                            let kind = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            if kind == "hatch.voice.session" {
+                                if http_status != Some(200) {
+                                    return Err(BackendError::Unavailable(
+                                        "Muse voice readiness preceded HTTP admission".into(),
+                                    ));
+                                }
+                                let thread_id =
+                                    admitted_voice_thread(&evt, &call_id, requested_thread)?;
+                                return Ok((voice_stream_id, ndjson_buf, thread_id));
+                            } else if kind == "error" {
+                                let msg = evt
+                                    .pointer("/error/message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("voice session error");
+                                return Err(BackendError::Unavailable(format!(
+                                    "Muse voice error before readiness: {msg}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Some(Ok(Message::Ping(p))) => {
+                    let _ = send_live_message(&mut ws, Message::Pong(p)).await;
+                }
+                Some(Ok(Message::Close(_))) | None => {
+                    return Err(BackendError::Unavailable(format!(
+                        "Muse Noise connection closed before readiness (status={http_status:?})"
+                    )));
+                }
+                Some(Err(e)) => {
+                    return Err(BackendError::Unavailable(format!(
+                        "Muse Noise transport error: {e}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        BackendError::Unavailable("timed out waiting for Muse /voice/realtime readiness".into())
+    })?;
+    let (voice_stream_id, ndjson_buf, thread_id) = result?;
+    Ok(Admitted {
+        ws,
+        noise,
+        voice_stream_id,
+        call_id,
+        started_at,
+        ndjson_buf,
+        thread_id,
+        generation,
+    })
+}
+
 impl VoiceBackend for MuseGadgetBackend {
     fn name(&self) -> &'static str {
         "muse-gadget-call"
@@ -1391,7 +1824,7 @@ impl VoiceBackend for MuseGadgetBackend {
 
     fn start(&self, events: mpsc::Sender<BackendEvent>) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
-            let state_dir = self.config.resolve_muse_gadget_state_dir();
+            let state_dir = self.core.config.resolve_muse_gadget_state_dir();
             match load_pairing_state(&state_dir) {
                 Ok(_) => info!("Muse Gadget API backend ready"),
                 Err(err) => {
@@ -1400,6 +1833,11 @@ impl VoiceBackend for MuseGadgetBackend {
             }
             let mut inner = self.inner.lock().await;
             inner.events = Some(events);
+            if self.core.config.backends.muse_gadget_call.warm_transport {
+                inner.warm.get_or_insert_with(|| {
+                    WarmHandle::start(self.core.clone(), self.standby.subscribe())
+                });
+            }
             Ok(())
         })
     }
@@ -1414,193 +1852,26 @@ impl VoiceBackend for MuseGadgetBackend {
                 let _ = previous.task.await;
             }
 
-            let state_dir = self.config.resolve_muse_gadget_state_dir();
-            let sdk_token = load_sdk_token(&self.config, self.dotenv_path.as_deref(), &state_dir)?;
-            let (_, pairing, vms) =
-                fetch_vms_with_refresh(&self.http, &state_dir, sdk_token.as_deref(), api_root)
-                    .await?;
-
-            let cfg = self.config.backends.muse_gadget_call.clone();
-            let vm = select_vm(&vms, &cfg.vm_id, &pairing.preferred_vm_id)?.clone();
-            let app_id = if cfg.app_id.trim().is_empty() {
-                "hatch-web".to_string()
-            } else {
-                cfg.app_id.clone()
-            };
-
-            info!(
-                vm_id = %vm.vm_id,
-                vm_name = %vm.vm_name,
-                noise_host = DEFAULT_NOISE_HOST,
-                "Connecting to Muse Gadget realtime voice API over Noise XX"
-            );
-
-            let (mut ws, mut noise) =
-                establish_noise_session(&vm.vm_id, &vm.vm_auth_token, &app_id)
-                    .await
-                    .map_err(|e| BackendError::Unavailable(e.to_string()))?;
-
-            let call_id = Uuid::new_v4().to_string();
-            let started_at = SystemTime::now();
-            let path = format!("/voice/realtime?call_id={call_id}");
-            let (voice_stream_id, open_frames) = noise
-                .start_stream_request(
-                    "POST",
-                    &path,
-                    vec![Header {
-                        key: "Content-Type".to_string(),
-                        value: "application/x-ndjson; charset=utf-8".to_string(),
-                    }],
-                )
-                .map_err(|e| BackendError::Runtime(e.to_string()))?;
-            for f in open_frames {
-                ws.send(Message::Binary(f.into()))
-                    .await
-                    .map_err(|e| BackendError::Unavailable(e.to_string()))?;
-            }
-
-            // Send admission + end_call_stop capability offer.
-            let mut start_evt = json!({
-                "type": "hatch.voice.call.start",
-                "call_id": call_id,
-                "device_id": pairing.node_id,
-                "call_media_type": "audio",
-                "proactive_greeting_enabled": false,
-                "screen": false,
-            });
+            let cfg = &self.core.config.backends.muse_gadget_call;
             let requested_thread = cfg.thread_id.trim();
-            if !requested_thread.is_empty() {
-                start_evt["thread_id"] = json!(requested_thread);
-            }
-            let offer_evt = json!({
-                "type": "hatch.voice.capability.offer",
-                "end_call_stop": 1
-            });
-            let mut init_ndjson = serde_json::to_vec(&start_evt).unwrap_or_default();
-            init_ndjson.push(b'\n');
-            init_ndjson.extend_from_slice(&serde_json::to_vec(&offer_evt).unwrap_or_default());
-            init_ndjson.push(b'\n');
-
-            for f in noise
-                .encrypt_body_chunk(voice_stream_id, init_ndjson, false)
-                .map_err(|e| BackendError::Runtime(e.to_string()))?
-            {
-                ws.send(Message::Binary(f.into()))
-                    .await
-                    .map_err(|e| BackendError::Unavailable(e.to_string()))?;
-            }
-
-            // Wait for HTTP 200 response + hatch.voice.session readiness.
-            let mut ndjson_buf = Vec::<u8>::new();
-            let mut http_status: Option<i32> = None;
-            let ready_deadline = Instant::now() + Duration::from_secs(25);
-
-            let admitted_thread_id = 'admission: loop {
-                let remaining = ready_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    let _ = ws.close(None).await;
-                    return Err(BackendError::Unavailable(
-                        "timed out waiting for Muse /voice/realtime readiness".into(),
-                    ));
-                }
-                let next_msg = tokio::time::timeout(remaining, ws.next())
-                    .await
-                    .map_err(|_| {
-                        BackendError::Unavailable(
-                            "timed out waiting for Muse /voice/realtime response".into(),
-                        )
-                    })?;
-                match next_msg {
-                    Some(Ok(Message::Binary(bytes))) => {
-                        let frame = noise
-                            .decrypt_frame(&bytes)
-                            .map_err(|e| BackendError::Runtime(e.to_string()))?;
-                        let Some(frame) = frame else { continue };
-                        if frame.stream_id != voice_stream_id {
-                            continue;
-                        }
-                        match frame.payload {
-                            ServiceFramePayload::Response(resp) => {
-                                http_status = Some(resp.status);
-                                if resp.status != 200 {
-                                    let body_text = String::from_utf8_lossy(&resp.body);
-                                    let _ = ws.close(None).await;
-                                    return Err(BackendError::Unavailable(format!(
-                                        "Muse /voice/realtime rejected call with HTTP {}: {}",
-                                        resp.status,
-                                        body_text.trim()
-                                    )));
-                                }
-                                ndjson_buf.extend_from_slice(&resp.body);
-                            }
-                            ServiceFramePayload::BodyChunk(chunk) => {
-                                ndjson_buf.extend_from_slice(&chunk.data);
-                                if chunk.end_body {
-                                    return Err(BackendError::Unavailable(
-                                        "Muse /voice/realtime stream closed before readiness"
-                                            .into(),
-                                    ));
-                                }
-                            }
-                            ServiceFramePayload::Reset(reset) => {
-                                return Err(BackendError::Unavailable(format!(
-                                    "Muse /voice/realtime stream reset (code={}): {}",
-                                    reset.code, reset.reason
-                                )));
-                            }
-                            ServiceFramePayload::Request(_) => {}
-                        }
-
-                        while let Some(nl) = ndjson_buf.iter().position(|&b| b == b'\n') {
-                            let line: Vec<u8> = ndjson_buf.drain(..=nl).collect();
-                            let trimmed = std::str::from_utf8(&line).unwrap_or_default().trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            if let Ok(evt) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                                let kind = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                                if kind == "hatch.voice.session" {
-                                    if http_status != Some(200) {
-                                        return Err(BackendError::Unavailable(
-                                            "Muse voice readiness preceded HTTP admission".into(),
-                                        ));
-                                    }
-                                    break 'admission admitted_voice_thread(
-                                        &evt,
-                                        &call_id,
-                                        requested_thread,
-                                    )?;
-                                } else if kind == "error" {
-                                    let msg = evt
-                                        .pointer("/error/message")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("voice session error");
-                                    return Err(BackendError::Unavailable(format!(
-                                        "Muse voice error before readiness: {msg}"
-                                    )));
-                                }
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Ping(p))) => {
-                        let _ = ws.send(Message::Pong(p)).await;
-                    }
-                    Some(Ok(Message::Close(_))) | None => {
-                        return Err(BackendError::Unavailable(format!(
-                            "Muse Noise connection closed before readiness (status={http_status:?})"
-                        )));
-                    }
-                    Some(Err(e)) => {
-                        return Err(BackendError::Unavailable(format!(
-                            "Muse Noise transport error: {e}"
-                        )));
-                    }
-                    _ => {}
-                }
-            };
-
+            let call_start = Instant::now();
+            let guard = CallEndedGuard::new(self.inner.lock().await.warm.as_ref());
+            let (call, timing) = self.core.open_call(&guard, requested_thread).await?;
+            let Admitted {
+                mut ws,
+                mut noise,
+                voice_stream_id,
+                call_id,
+                started_at,
+                mut ndjson_buf,
+                thread_id: admitted_thread_id,
+                generation,
+            } = call;
+            let core = self.core.clone();
             info!(
-                %call_id,
+                %call_id, backend_start_ms = ms(call_start), path = timing.path, cached_discovery = timing.cached_discovery,
+                discovery_ms = timing.discovery_ms, handshake_ms = timing.handshake_ms,
+                probe_ms = timing.probe_ms, admission_ms = timing.admission_ms, warm_age_ms = timing.warm_age_ms,
                 verified_requested_thread = !requested_thread.is_empty(),
                 "Muse Gadget realtime voice call is live"
             );
@@ -1630,6 +1901,7 @@ impl VoiceBackend for MuseGadgetBackend {
             }
 
             let task = tokio::spawn(async move {
+                let _guard = guard;
                 let mut uplink_16k_buf = Vec::<u8>::with_capacity(UPLINK_16K_FRAME_SAMPLES * 4);
                 let mut downlink_24k_buf = Vec::<u8>::with_capacity(DOWNLINK_24K_CHUNK_BYTES * 8);
                 let mut downlink_queue =
@@ -1675,6 +1947,7 @@ impl VoiceBackend for MuseGadgetBackend {
                         }
                         _ = ping_ticker.tick() => {
                             if send_live_message(&mut ws, Message::Ping(Vec::new().into())).await.is_err() {
+                                end_reason = "transport_closed".into();
                                 break;
                             }
                         }
@@ -1887,14 +2160,17 @@ impl VoiceBackend for MuseGadgetBackend {
                                 }
                                 Some(Ok(Message::Ping(p))) => {
                                     if send_live_message(&mut ws, Message::Pong(p)).await.is_err() {
+                                end_reason = "transport_closed".into();
                                         break;
                                     }
                                 }
                                 Some(Ok(Message::Close(_))) | None => {
+                                end_reason = "transport_closed".into();
                                     break;
                                 }
                                 Some(Err(err)) => {
                                     debug!(%err, "Muse Noise WebSocket closed");
+                                end_reason = "transport_closed".into();
                                     break;
                                 }
                                 _ => {}
@@ -1903,6 +2179,17 @@ impl VoiceBackend for MuseGadgetBackend {
                     }
                 }
 
+                if matches!(
+                    end_reason.as_str(),
+                    "transport_send_failed"
+                        | "encrypt_failed"
+                        | "decrypt_failed"
+                        | "remote_reset"
+                        | "session_dead"
+                        | "transport_closed"
+                ) {
+                    core.invalidate(generation).await;
+                }
                 info!(
                     forwarded_frames,
                     forwarded_voice_frames,
@@ -2023,9 +2310,18 @@ impl VoiceBackend for MuseGadgetBackend {
         })
     }
 
+    fn set_standby(&self, connected: bool) {
+        self.standby.send_replace(connected);
+    }
+
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            self.set_standby(false);
+            let warm = self.inner.lock().await.warm.take();
             let _ = self.stop_call("bridge_shutdown".to_string()).await;
+            if let Some(handle) = warm {
+                handle.shutdown().await;
+            }
         })
     }
 }

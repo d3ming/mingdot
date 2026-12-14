@@ -353,6 +353,9 @@ pub struct MuseGadgetCallConfig {
     pub speaking_hold_ms: u64,
     /// Hang up after this many seconds with neither side speaking. Zero disables it.
     pub silence_timeout_sec: u64,
+    /// Keep one handshaken Noise connection ready while a satellite is connected,
+    /// so a wake only opens `/voice/realtime`. Costs one idle socket plus keepalives.
+    pub warm_transport: bool,
 }
 
 impl Default for MuseGadgetCallConfig {
@@ -367,6 +370,7 @@ impl Default for MuseGadgetCallConfig {
             speaking_rms_threshold: 300.0,
             speaking_hold_ms: 350,
             silence_timeout_sec: 20,
+            warm_transport: true,
         }
     }
 }

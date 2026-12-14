@@ -877,6 +877,7 @@ impl SharedState {
             let mut state = self.state.lock().await;
             state.clients.remove(&owner);
             state.cancel_preflight(owner);
+            self.publish_standby(&state);
             state
                 .call
                 .as_ref()
@@ -885,6 +886,14 @@ impl SharedState {
         };
         if let Some(id) = id {
             self.stop_call(id, "satellite_disconnected".into()).await;
+        }
+    }
+
+    /// Backends may keep a connection ready only while a satellite is connected.
+    pub(super) fn publish_standby(&self, state: &BridgeState) {
+        let connected = state.clients.values().any(|c| c.device_id.is_some());
+        for backend in self.backends.values() {
+            backend.set_standby(connected);
         }
     }
 

@@ -145,6 +145,7 @@ sdk_token_env = "MUSEGADGET_SDK_TOKEN"
 half_duplex = false
 speaking_rms_threshold = 220.0
 speaking_hold_ms = 450
+warm_transport = true
 
 [satellite]
 enable_wake_word = true
@@ -155,6 +156,22 @@ To pin voice calls to a specific conversation, set `thread_id` in your private
 config. The bridge requires Muse's readiness event to return that exact thread
 for this call before it opens the audio path. Missing or different thread
 admission fails the call. An empty setting uses Muse's default routing.
+
+### Standby and discovery
+
+After a satellite says Hello, the bridge can keep one handshaken Noise connection
+ready for its single Muse call slot. No voice stream or audio is sent until a trigger.
+A wake checks that the spare still answers before opening the call. A failed check
+falls back to a fresh connection. Once admission starts, the bridge never repeats
+that request automatically. When the call ends the bridge prepares another spare.
+The last satellite disconnect closes it. Set `warm_transport = false` to connect
+only on demand.
+
+VM discovery is shared across calls for up to 30 minutes. Changes to pairing or
+VM selection, connection failures and rejected admissions invalidate cached results.
+A refresh rejected with HTTP 401 is remembered in memory so repeated wakes do
+not retry the same credentials. Re-pair the device to restore access. The bridge
+checks the local files again on the next wake.
 
 ### Verify, Restart & Deploy
 

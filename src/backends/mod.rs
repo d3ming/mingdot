@@ -53,6 +53,9 @@ pub trait VoiceBackend: Send + Sync {
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>>;
     fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn set_muted(&self, muted: bool) -> BoxFuture<'_, Result<(), BackendError>>;
+    /// Whether any satellite is connected. A backend may keep a connection
+    /// ready only while one is. Must not block.
+    fn set_standby(&self, _satellites_connected: bool) {}
     fn shutdown(&self) -> BoxFuture<'_, ()>;
 }
 

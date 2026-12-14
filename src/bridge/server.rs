@@ -523,6 +523,7 @@ async fn handle_connection(
                                     .any(|feature| feature == "reply_interrupt_v1");
                             client.device_volume = client.reply_interrupt
                                 && features.iter().any(|feature| feature == "device_volume_v1");
+                            shared.publish_standby(&state);
                             superseded
                         };
                         info!(%peer_addr, client_id, %device_id, protocol_version, muted, ?device_class,
@@ -677,6 +678,7 @@ mod tests {
     struct FakeBackend {
         events: Mutex<Option<mpsc::Sender<BackendEvent>>>,
         call_active: AtomicBool,
+        standby: AtomicBool,
         muted: AtomicBool,
     }
 
@@ -685,6 +687,7 @@ mod tests {
             Self {
                 events: Mutex::new(None),
                 call_active: AtomicBool::new(false),
+                standby: AtomicBool::new(false),
                 muted: AtomicBool::new(false),
             }
         }
@@ -752,6 +755,10 @@ mod tests {
                 self.muted.store(muted, AtomicOrdering::SeqCst);
                 Ok(())
             })
+        }
+
+        fn set_standby(&self, connected: bool) {
+            self.standby.store(connected, AtomicOrdering::SeqCst);
         }
 
         fn shutdown(&self) -> BoxFuture<'_, ()> {
@@ -859,6 +866,7 @@ mod tests {
         );
         let (mut ws, _) = connect_async(req).await.expect("valid token must connect");
 
+        assert!(!backend.standby.load(AtomicOrdering::SeqCst));
         let hello = ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             device_id: "echo-test".to_string(),
@@ -889,6 +897,7 @@ mod tests {
             other => panic!("expected Welcome, got {other:?}"),
         }
 
+        assert!(backend.standby.load(AtomicOrdering::SeqCst));
         // 4. Ping -> Pong.
         ws.send(Message::Text(
             ControlMessage::Ping { ts: 42.5 }.to_json().unwrap().into(),
@@ -990,6 +999,13 @@ mod tests {
         }
 
         let _ = ws.close(None).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while backend.standby.load(AtomicOrdering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("last disconnect should leave standby");
         let _ = shutdown_tx.send(());
         server_task.await.unwrap();
     }
