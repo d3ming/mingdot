@@ -484,19 +484,31 @@ async fn handle_connection(
                                 Some(client) if client.device_id.is_some() => continue,
                                 Some(_) => {}
                             }
-                            // A reconnecting device replaces its half-open
-                            // predecessor. Only the same trust class may do so:
-                            // a shared-bearer client never displaces an enrolled one.
+                            // An enrolled device, proven by its own token, replaces
+                            // its half-open predecessor. Shared-bearer clients may
+                            // legitimately repeat a device_id (one config deployed
+                            // to several Dots), so they coexist; the read deadline
+                            // frees a half-open one.
                             let superseded: Vec<(u64, Arc<Notify>)> = state
                                 .clients
                                 .iter()
                                 .filter(|&(&id, other)| {
                                     id != client_id
-                                        && other.device_id.as_deref() == Some(device_id.as_str())
-                                        && other.enrollment.is_some() == enrollment.is_some()
+                                        && enrollment.is_some()
+                                        && other
+                                            .enrollment
+                                            .as_ref()
+                                            .is_some_and(|other| other.matches(&device_id))
                                 })
                                 .map(|(&id, other)| (id, other.close.clone()))
                                 .collect();
+                            for (old, _) in &superseded {
+                                // Inert from here on: its messages find no client,
+                                // and a trigger from this socket gets bridge_busy
+                                // until the old call's stop completes.
+                                state.clients.remove(old);
+                                state.cancel_preflight(*old);
+                            }
                             let client = state.clients.get_mut(&client_id).expect("checked above");
                             client.device_id = Some(device_id.clone());
                             client.enrollment = enrollment.clone();
@@ -517,8 +529,10 @@ async fn handle_connection(
                                 "Hello supersedes this device's older connection"
                             );
                             old_close.notify_one();
-                            // Release its call before Welcome so a trigger right after it is not busy.
-                            shared.disconnect(old).await;
+                            // Stopping its call can wait out a whole backend start;
+                            // never hold this reader (Welcome, Pong) behind it.
+                            let shared = shared.clone();
+                            tokio::spawn(async move { shared.disconnect(old).await });
                         }
                         shared.set_client_muted(client_id, muted).await;
                         let session_state = shared.state.lock().await.state_for(client_id);
@@ -636,6 +650,8 @@ async fn handle_connection(
             info!(%peer_addr, client_id, "Closing superseded or unreachable satellite");
         }
     }
+    // Close the socket now; stopping its call may wait out a backend start.
+    drop((ws_sink, ws_read));
     shared.disconnect(client_id).await;
     info!(%peer_addr, client_id, "Satellite disconnected");
 }

@@ -94,6 +94,7 @@ struct MockMuse {
     stop_gate: Mutex<Option<StopGate>>,
     start_gate: Mutex<Option<oneshot::Receiver<()>>>,
     muted: AtomicBool,
+    heard_while_muted: AtomicUsize,
     replay: Mutex<Vec<Vec<u8>>>,
 }
 
@@ -161,6 +162,10 @@ impl VoiceBackend for MockMuse {
         pcm: Vec<u8>,
     ) -> crate::backends::BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
+            if self.muted.load(Ordering::Relaxed) {
+                // Muse and the browser backends drop these.
+                self.heard_while_muted.fetch_add(1, Ordering::Relaxed);
+            }
             if self.legacy_events
                 && !self.muted.load(Ordering::Relaxed)
                 && let Some(tx) = self.events.lock().await.as_ref()
@@ -1274,23 +1279,115 @@ async fn a_silent_satellite_releases_its_call_at_the_read_deadline() {
     shutdown.send(()).unwrap();
 }
 
-/// Audit S1: a reconnecting device got bridge_busy while its stale socket
-/// still owned the call.
+/// Review of baded6c: two Dots deployed from one config share the default
+/// device_id and must not evict each other in a reconnect loop.
 #[tokio::test]
-async fn a_second_hello_from_the_same_device_supersedes_its_stale_connection() {
+async fn unenrolled_satellites_sharing_a_device_id_both_stay_connected() {
     let (muse, address, shutdown) = launch_config(
         AppConfig::default(),
         Arc::new(MockServices::new(None)),
         true,
     )
     .await;
-    let mut stale = client(address).await;
+    let mut first = client(address).await;
+    trigger(&mut first, TriggerAction::Start).await;
+    state(&mut first, SessionState::Connecting).await;
+    state(&mut first, SessionState::Listening).await;
+    let mut second = client(address).await;
+    ping(&mut second, 1.0).await;
+    busy(&mut second, TriggerAction::Start).await;
+    frame(&mut first, &[41; FRAME_BYTES]).await;
+    expect_audio(&mut first, AudioFrameKind::Downlink, &[41; FRAME_BYTES]).await;
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 0);
+    shutdown.send(()).unwrap();
+}
+
+async fn launch_enrolled_show() -> (
+    Arc<MockMuse>,
+    SocketAddr,
+    oneshot::Sender<()>,
+    tempfile::NamedTempFile,
+) {
+    use crate::config::{LocalDeviceConfig, LocalDeviceKind};
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(fixture.path(), "TEST_SHOW_BEARER=fixture-show-local\n").unwrap();
+    let mut config = AppConfig::default();
+    config.bridge.backend = BackendKind::MuseGadgetCall;
+    config.bridge.local_devices.insert(
+        "fixture-show".into(),
+        LocalDeviceConfig {
+            auth_token_env: "TEST_SHOW_BEARER".into(),
+            label: "Fixture Show".into(),
+            kind: LocalDeviceKind::EchoShow,
+        },
+    );
+    let muse = Arc::new(MockMuse {
+        legacy_events: true,
+        ..Default::default()
+    });
+    let bridge = BridgeServer::new(config, "local-test".into(), muse.clone())
+        .enroll_local_devices(Some(fixture.path()))
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    tokio::spawn(bridge.run_with_listener(listener, async {
+        let _ = stopped.await;
+    }));
+    (muse, address, stop, fixture)
+}
+
+/// Retries a start until the previous call has released the slot.
+async fn start_when_free(satellite: &mut Socket) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            trigger(satellite, TriggerAction::Start).await;
+            match read_control(satellite).await {
+                ControlMessage::State {
+                    state: SessionState::Connecting,
+                    ..
+                } => break,
+                ControlMessage::State {
+                    state: SessionState::Idle,
+                    reason: Some(reason),
+                } if reason == "bridge_busy" => tokio::task::yield_now().await,
+                other => panic!("unexpected state: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Audit S1 and review of baded6c: a reconnecting enrolled device got
+/// bridge_busy while its stale socket owned the call, and superseding it
+/// must not hold the new socket's Welcome and Pong behind a slow start.
+#[tokio::test]
+async fn an_enrolled_reconnect_supersedes_its_stale_connection_without_waiting() {
+    let (muse, address, shutdown, _fixture) = launch_enrolled_show().await;
+    let (admit, admission) = oneshot::channel();
+    *muse.start_gate.lock().await = Some(admission);
+    let show = |address| {
+        connect_with_features(
+            address,
+            "fixture-show",
+            false,
+            false,
+            "fixture-show-local",
+            &[],
+        )
+    };
+    let mut stale = show(address).await;
     trigger(&mut stale, TriggerAction::Start).await;
     state(&mut stale, SessionState::Connecting).await;
-    state(&mut stale, SessionState::Listening).await;
-    // Welcome (asserted idle by the helper) follows the stale call's release.
-    let mut fresh = client(address).await;
-    assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
+
+    let reconnect = Instant::now();
+    let mut fresh = show(address).await; // asserts Welcome { session_state: idle }
+    ping(&mut fresh, 1.0).await;
+    let answered = reconnect.elapsed();
+    assert!(answered < Duration::from_millis(200), "{answered:?}");
+    // The old call is still starting: a deterministic busy, not a wait.
+    busy(&mut fresh, TriggerAction::Start).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(Ok(message)) = stale.next().await {
             if matches!(message, Message::Close(_)) {
@@ -1300,11 +1397,79 @@ async fn a_second_hello_from_the_same_device_supersedes_its_stale_connection() {
     })
     .await
     .unwrap();
-    trigger(&mut fresh, TriggerAction::Start).await;
-    state(&mut fresh, SessionState::Connecting).await;
+
+    let (entered, in_stop) = oneshot::channel();
+    let (finish, teardown) = oneshot::channel();
+    *muse.stop_gate.lock().await = Some(StopGate {
+        entered,
+        finish: teardown,
+    });
+    admit.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), in_stop)
+        .await
+        .unwrap()
+        .unwrap();
+    finish.send(()).unwrap();
+    start_when_free(&mut fresh).await;
     state(&mut fresh, SessionState::Listening).await;
     frame(&mut fresh, &[66; FRAME_BYTES]).await;
     expect_audio(&mut fresh, AudioFrameKind::Downlink, &[66; FRAME_BYTES]).await;
     assert_eq!(muse.starts.load(Ordering::Relaxed), 2);
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
+    shutdown.send(()).unwrap();
+}
+
+/// Review of baded6c: a device muted at trigger time and unmuted while the
+/// backend connects had its pre-roll flushed into a still-muted backend.
+#[tokio::test]
+async fn preroll_after_an_unmute_during_connect_reaches_an_unmuted_backend() {
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let (admit, admission) = oneshot::channel();
+    *muse.start_gate.lock().await = Some(admission);
+    let mut dot = connect_satellite(address, "mock-dot", true, true).await;
+    trigger(&mut dot, TriggerAction::Start).await;
+    state(&mut dot, SessionState::Connecting).await;
+    send(&mut dot, ControlMessage::Mute { muted: false }).await;
+    let frames: Vec<Vec<u8>> = (1..=3i16)
+        .map(|i| i.to_le_bytes().repeat(FRAME_BYTES / 2))
+        .collect();
+    for pcm in &frames {
+        frame(&mut dot, pcm).await;
+    }
+    ping(&mut dot, 1.0).await;
+    admit.send(()).unwrap();
+    state(&mut dot, SessionState::Listening).await;
+    for pcm in &frames {
+        expect_audio(&mut dot, AudioFrameKind::Downlink, pcm).await;
+    }
+    assert_eq!(*muse.replay.lock().await, frames);
+    assert_eq!(muse.heard_while_muted.load(Ordering::Relaxed), 0);
+    shutdown.send(()).unwrap();
+}
+
+/// A satellite that leaves while its call is still connecting frees the slot.
+#[tokio::test]
+async fn disconnect_while_connecting_frees_the_call_slot() {
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let (admit, admission) = oneshot::channel();
+    *muse.start_gate.lock().await = Some(admission);
+    let mut leaving = client(address).await;
+    trigger(&mut leaving, TriggerAction::Start).await;
+    state(&mut leaving, SessionState::Connecting).await;
+    let mut next = connect_satellite(address, "mock-dot-2", false, true).await;
+    drop(leaving);
+    admit.send(()).unwrap();
+    start_when_free(&mut next).await;
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
     shutdown.send(()).unwrap();
 }

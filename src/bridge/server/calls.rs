@@ -175,7 +175,7 @@ impl BridgeState {
         }
     }
 
-    fn cancel_preflight(&mut self, owner: u64) {
+    pub(super) fn cancel_preflight(&mut self, owner: u64) {
         if self
             .preflight
             .as_ref()
@@ -530,7 +530,7 @@ impl SharedState {
                 // Hold the uplink lane from going live until the pre-roll is
                 // flushed, so live frames queue behind it in order.
                 let _lane = self.uplink_lane.lock().await;
-                let (preroll, dropped) = {
+                let (preroll, dropped, muted) = {
                     let mut state = self.state.lock().await;
                     let muted = state
                         .clients
@@ -548,8 +548,12 @@ impl SharedState {
                         }
                     }
                     let live = call.state != SessionState::Idle && !call.fenced() && !muted;
-                    (if live { preroll } else { VecDeque::new() }, dropped)
+                    (if live { preroll } else { VecDeque::new() }, dropped, muted)
                 };
+                // A mute change during the connect is still queued behind this
+                // transition; apply the current state before flushing, or a
+                // device unmuted mid-connect would flush into a muted backend.
+                self.sync_mute(kind, muted).await;
                 info!(
                     source,
                     keyword,
