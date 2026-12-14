@@ -17,15 +17,20 @@ then sends `reply_interrupt` with those values and a numeric `request_id`.
 `reply_interrupt_result` echoes all three fields. Legacy clients keep their
 existing message and PCM order.
 
-`local_only` closes both directions of that call's audio at the bridge.
-The native client must cancel its own playback before sending the interrupt,
-because audio already delivered over the socket cannot be withdrawn. The
-bridge drops queued and later reply PCM and refuses subsequent interrupts
-for that epoch as `superseded`. A foreign socket or stale call also gets
-`superseded`. If the bridge can't queue the context, it withholds scoped PCM
-and volume requests. Explicit Trigger Stop still ends the call. Natural
-backend termination also quiesces its producer and drains the backend event
-queue before another device can start.
+No backend can yet mark where a new reply begins, so the owner's interrupt
+ends the call. The bridge drops queued and later reply PCM and later uplink,
+answers `call_closed`, stops the backend call, then sends
+`{"type":"state","state":"idle","reason":"reply_interrupted"}`. The result
+always precedes that Idle; a client starts a new call with a fresh trigger.
+This applies while the call is still connecting too, so the backend never
+hears a user whose client has already fenced playback. The native client
+must cancel its own playback before sending the interrupt, because audio
+already delivered over the socket cannot be withdrawn. Later interrupts for
+that call, a foreign socket and a stale call get `superseded`. The bridge no
+longer sends `local_only`. If the bridge can't queue the context, it
+withholds scoped PCM and volume requests. Explicit Trigger Stop still ends
+the call. Natural backend termination also quiesces its producer and drains
+the backend event queue before another device can start.
 
 Muse's `input_audio_buffer.speech_started` clears only the pending Muse
 backend queue. `hatch.voice.switch_input_hold` can independently block

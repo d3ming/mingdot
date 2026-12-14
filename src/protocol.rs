@@ -143,9 +143,14 @@ pub enum TriggerSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplyInterruptStatus {
+    /// Legacy result: the bridge fenced audio but kept the call open. No
+    /// longer emitted; kept so older peers still parse.
     LocalOnly,
     Superseded,
     Unsupported,
+    /// The bridge fenced reply audio and is ending the backend call. A
+    /// terminal `state: idle` follows on the same socket.
+    CallClosed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

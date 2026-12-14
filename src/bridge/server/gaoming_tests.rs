@@ -92,6 +92,7 @@ struct MockMuse {
     starts: AtomicUsize,
     stops: AtomicUsize,
     stop_gate: Mutex<Option<StopGate>>,
+    start_gate: Mutex<Option<oneshot::Receiver<()>>>,
     muted: AtomicBool,
     replay: Mutex<Vec<Vec<u8>>>,
 }
@@ -117,6 +118,10 @@ impl VoiceBackend for MockMuse {
     fn start_call(&self) -> crate::backends::BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
             self.starts.fetch_add(1, Ordering::Relaxed);
+            let gate = self.start_gate.lock().await.take();
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             if self.legacy_events
                 && let Some(tx) = self.events.lock().await.as_ref()
             {
@@ -719,7 +724,8 @@ async fn read_control(socket: &mut Socket) -> ControlMessage {
 }
 
 #[tokio::test]
-async fn reply_interrupt_fences_call_without_stopping_it_and_keeps_stop_available() {
+/// Audit P1-1: an interrupt used to fence the whole call and leave it deaf.
+async fn reply_interrupt_closes_the_call_and_a_new_wake_starts_fresh() {
     let (muse, address, shutdown) = launch_config(
         AppConfig::default(),
         Arc::new(MockServices::new(None)),
@@ -773,27 +779,100 @@ async fn reply_interrupt_fences_call_without_stopping_it_and_keeps_stop_availabl
     );
     frame(&mut show, &[41; FRAME_BYTES]).await;
     expect_audio(&mut show, AudioFrameKind::Downlink, &[41; FRAME_BYTES]).await;
+    // The owner's interrupt closes the call; uplink sent after it is dropped
+    // and the call ends instead of staying open but deaf.
     send(&mut show, interrupt.clone()).await;
+    frame(&mut show, &[63; FRAME_BYTES]).await;
     assert_eq!(
         read_control(&mut show).await,
-        result(ReplyInterruptStatus::LocalOnly)
+        result(ReplyInterruptStatus::CallClosed)
     );
+    assert_eq!(read_control(&mut show).await, interrupted_idle());
+    assert_eq!(*muse.replay.lock().await, vec![vec![41; FRAME_BYTES]]);
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
     send(&mut show, interrupt).await;
     assert_eq!(
         read_control(&mut show).await,
         result(ReplyInterruptStatus::Superseded)
     );
-    let events = muse.events.lock().await.as_ref().unwrap().clone();
-    events
-        .send(BackendEvent::DownlinkPcm(vec![63; FRAME_BYTES]))
-        .await
-        .unwrap();
-    frame(&mut show, &[63; FRAME_BYTES]).await;
-    ping(&mut show, 5.0).await;
-    assert_eq!(*muse.replay.lock().await, vec![vec![41; FRAME_BYTES]]);
-    assert_eq!(muse.stops.load(Ordering::Relaxed), 0);
+    // A second wake starts a fresh call whose uplink reaches the backend.
+    trigger(&mut show, TriggerAction::Start).await;
+    state(&mut show, SessionState::Connecting).await;
+    assert_eq!(
+        read_control(&mut show).await,
+        ControlMessage::ReplyContext {
+            call_id: 1,
+            reply_epoch: 1
+        }
+    );
+    state(&mut show, SessionState::Listening).await;
+    frame(&mut show, &[66; FRAME_BYTES]).await;
+    expect_audio(&mut show, AudioFrameKind::Downlink, &[66; FRAME_BYTES]).await;
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 2);
     trigger(&mut show, TriggerAction::Stop).await;
     state(&mut show, SessionState::Idle).await;
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 2);
+    shutdown.send(()).unwrap();
+}
+
+fn interrupted_idle() -> ControlMessage {
+    ControlMessage::State {
+        state: SessionState::Idle,
+        reason: Some("reply_interrupted".into()),
+    }
+}
+
+/// Audit S2: an interrupt while Muse is still connecting must not leave the
+/// backend hearing a user whose satellite is already fenced.
+#[tokio::test]
+async fn reply_interrupt_while_connecting_closes_the_call_before_any_uplink() {
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let (admit, admission) = oneshot::channel();
+    *muse.start_gate.lock().await = Some(admission);
+    let mut show = connect_with_features(
+        address,
+        "mock-show",
+        false,
+        false,
+        "local-test",
+        &["reply_interrupt_v1"],
+    )
+    .await;
+    trigger(&mut show, TriggerAction::Start).await;
+    state(&mut show, SessionState::Connecting).await;
+    assert!(matches!(
+        read_control(&mut show).await,
+        ControlMessage::ReplyContext { call_id: 0, .. }
+    ));
+    send(
+        &mut show,
+        ControlMessage::ReplyInterrupt {
+            request_id: 3,
+            call_id: 0,
+            reply_epoch: 1,
+        },
+    )
+    .await;
+    assert_eq!(
+        read_control(&mut show).await,
+        ControlMessage::ReplyInterruptResult {
+            request_id: 3,
+            call_id: 0,
+            reply_epoch: 1,
+            status: ReplyInterruptStatus::CallClosed,
+        }
+    );
+    frame(&mut show, &[52; FRAME_BYTES]).await;
+    admit.send(()).unwrap();
+    // No Listening from the admitted backend leaks between result and Idle.
+    assert_eq!(read_control(&mut show).await, interrupted_idle());
+    assert!(muse.replay.lock().await.is_empty());
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 1);
     assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
     shutdown.send(()).unwrap();
 }

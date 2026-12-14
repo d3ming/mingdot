@@ -486,12 +486,9 @@ async fn handle_connection(
                         call_id,
                         reply_epoch,
                     }) => {
-                        shared.state.lock().await.interrupt_reply(
-                            client_id,
-                            request_id,
-                            call_id,
-                            reply_epoch,
-                        );
+                        shared
+                            .interrupt_reply(client_id, request_id, call_id, reply_epoch)
+                            .await;
                     }
                     Ok(ControlMessage::DeviceVolumeResult {
                         call_id,

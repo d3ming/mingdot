@@ -60,9 +60,11 @@ struct Call {
     phase: CallPhase,
     state: SessionState,
     last_activity: Instant,
-    // The current backends cannot identify a new reply after a local interruption.
-    // Keep this epoch closed until the entire backend call ends.
+    // The current backends cannot identify a new reply after a local interruption,
+    // so an owner's interrupt fences this epoch and ends the whole call.
     reply_cancelled: Option<Arc<AtomicBool>>,
+    // Set by an owner's reply interrupt: the call is ending, whatever its phase.
+    interrupted: bool,
     input_held: Option<bool>,
     origin: Option<VoiceOrigin>,
     active: Arc<AtomicBool>,
@@ -137,6 +139,7 @@ impl BridgeState {
             reply_cancelled: self.clients[&owner]
                 .reply_interrupt
                 .then(|| Arc::new(AtomicBool::new(false))),
+            interrupted: false,
             input_held: None,
             origin: self.clients[&owner]
                 .enrollment
@@ -166,36 +169,38 @@ impl BridgeState {
         }
     }
 
+    /// Returns the call to end. Until a backend can mark reply boundaries, an
+    /// owner's interrupt fences reply audio and closes the call: keeping it
+    /// open would drop all later uplink and state while the satellite waits.
+    /// While Starting the same applies (the fence keeps uplink from reaching
+    /// the backend, and the queued stop runs once admission settles).
     pub(super) fn interrupt_reply(
-        &self,
+        &mut self,
         owner: u64,
         request_id: u64,
         call_id: u64,
         reply_epoch: u64,
-    ) {
-        let Some(client) = self.clients.get(&owner) else {
-            return;
-        };
+    ) -> Option<u64> {
+        let client = self.clients.get(&owner)?;
         if !client.reply_interrupt {
-            return;
+            return None;
         }
-        let status = match self.call.as_ref() {
+        let mut close = None;
+        let status = match self.call.as_mut() {
             Some(call)
                 if call.owner == owner
                     && call.id == call_id
                     && reply_epoch == FIRST_REPLY_EPOCH
-                    && matches!(call.phase, CallPhase::Active { .. }) =>
+                    && !call.interrupted
+                    && !matches!(call.phase, CallPhase::Stopping) =>
             {
                 if let Some(fence) = &call.reply_cancelled {
-                    if fence.swap(true, Ordering::AcqRel) {
-                        ReplyInterruptStatus::Superseded
-                    } else {
-                        info!(
-                            input_held = ?call.input_held,
-                            "Reply interrupted locally; backend cancel unavailable"
-                        );
-                        ReplyInterruptStatus::LocalOnly
-                    }
+                    fence.store(true, Ordering::Release);
+                    call.interrupted = true;
+                    call.active.store(false, Ordering::Release);
+                    info!(input_held = ?call.input_held, "Reply interrupted; closing call");
+                    close = Some(call.id);
+                    ReplyInterruptStatus::CallClosed
                 } else {
                     ReplyInterruptStatus::Unsupported
                 }
@@ -211,6 +216,7 @@ impl BridgeState {
                 status,
             },
         );
+        close
     }
 
     fn route_event(&mut self, kind: BackendKind, event: BackendEvent) -> Option<(u64, String)> {
@@ -534,7 +540,7 @@ impl SharedState {
             let ended = state
                 .call
                 .as_ref()
-                .is_some_and(|c| c.state == SessionState::Idle);
+                .is_some_and(|c| c.state == SessionState::Idle || c.interrupted);
             if ready && !ended && !turn.incomplete.load(Ordering::Acquire) {
                 let pcm = state.preflight.take().unwrap().replay;
                 let replay_at = Instant::now();
@@ -709,6 +715,25 @@ impl SharedState {
         let backend = self.backend_for_kind(kind);
         if let Err(err) = backend.send_uplink_pcm(pcm).await {
             debug!(client_id = owner, %err, backend = backend.name(), "Failed forwarding uplink PCM");
+        }
+    }
+
+    pub(super) async fn interrupt_reply(
+        self: &Arc<Self>,
+        owner: u64,
+        request_id: u64,
+        call_id: u64,
+        reply_epoch: u64,
+    ) {
+        let close =
+            self.state
+                .lock()
+                .await
+                .interrupt_reply(owner, request_id, call_id, reply_epoch);
+        if let Some(id) = close {
+            // The socket reader must not wait on the transition lock.
+            let shared = self.clone();
+            tokio::spawn(async move { shared.stop_call(id, "reply_interrupted".into()).await });
         }
     }
 
