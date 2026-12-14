@@ -2,6 +2,7 @@ use super::*;
 use std::collections::VecDeque;
 use tokio::sync::oneshot;
 pub(super) mod device_control;
+use crate::config::LocalDeviceKind;
 use device_control::{EnrolledDevice, PendingVolume, VoiceOrigin};
 
 pub(super) struct Satellite {
@@ -14,6 +15,7 @@ pub(super) struct Satellite {
     pub(super) reply_interrupt: bool,
     pub(super) device_volume: bool,
     pub(super) enrollment: Option<EnrolledDevice>,
+    pub(super) audio: AudioPolicy,
     // Ends this socket's connection task: a newer Hello superseded it, or it
     // could not take a terminal Idle.
     pub(super) close: Arc<Notify>,
@@ -30,10 +32,36 @@ pub(super) const CONTROL_RESERVE: usize = 32;
 // audio (contiguous with live uplink) and logs how much it dropped.
 pub(super) const PREROLL_MAX_FRAMES: usize = 120;
 
-const ECHO_SHOW_UPLINK_GAIN: f32 = 8.0; // +18 dB to match TECHO5's +21 dB Assist leveling
+/// Hello feature: the satellite levels its own uplink, so the bridge adds no gain.
+pub(super) const UPLINK_LEVELED_V1: &str = "uplink_leveled_v1";
+/// Hello feature: the satellite owns its audible/echo gate, so the bridge
+/// forwards every downlink frame.
+pub(super) const SHOW_AUDIBLE_GATE_V1: &str = "show_audible_gate_v1";
+// +18 dB, matching TECHO5's +21 dB Assist leveling, for Show builds that do not level.
+const LEGACY_SHOW_UPLINK_GAIN: f32 = 8.0;
+const LEGACY_SHOW_SILENT_DOWNLINK_RMS: f64 = 15.0;
 
-fn is_echo_show(device_id: Option<&str>) -> bool {
-    device_id.is_some_and(|id| id.starts_with("echo-show"))
+/// Audio handling the bridge owes one satellite. Device class comes only from
+/// the authenticated enrollment, never from the device_id a client claims.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct AudioPolicy {
+    /// Linear gain applied to this satellite's uplink before the backend.
+    pub(super) uplink_gain: Option<f32>,
+    /// Drop downlink frames quieter than `LEGACY_SHOW_SILENT_DOWNLINK_RMS`.
+    pub(super) drop_silent_downlink: bool,
+}
+
+impl AudioPolicy {
+    /// The legacy Show compensations apply only to an enrolled Echo Show that
+    /// has not declared it does the same job itself.
+    pub(super) fn for_client(kind: Option<LocalDeviceKind>, features: &[String]) -> Self {
+        let show = kind == Some(LocalDeviceKind::EchoShow);
+        let declares = |name: &str| features.iter().any(|feature| feature == name);
+        Self {
+            uplink_gain: (show && !declares(UPLINK_LEVELED_V1)).then_some(LEGACY_SHOW_UPLINK_GAIN),
+            drop_silent_downlink: show && !declares(SHOW_AUDIBLE_GATE_V1),
+        }
+    }
 }
 
 fn apply_pcm16_gain(pcm: &mut [u8], factor: f32) {
@@ -345,7 +373,7 @@ impl BridgeState {
                     call.last_activity = Instant::now();
                 }
                 if let Some(client) = self.clients.get(&owner) {
-                    if is_echo_show(client.device_id.as_deref()) && rms < 15.0 {
+                    if client.audio.drop_silent_downlink && rms < LEGACY_SHOW_SILENT_DOWNLINK_RMS {
                         return None;
                     }
                     let frame =
@@ -790,8 +818,8 @@ impl SharedState {
             if client.muted == Some(true) {
                 return;
             }
-            if is_echo_show(client.device_id.as_deref()) {
-                apply_pcm16_gain(&mut pcm, ECHO_SHOW_UPLINK_GAIN);
+            if let Some(gain) = client.audio.uplink_gain {
+                apply_pcm16_gain(&mut pcm, gain);
             }
             if let Some(pending) = state.preflight.as_mut() {
                 if pending.client_id == owner {
@@ -875,6 +903,50 @@ impl SharedState {
 }
 
 #[cfg(test)]
+mod audio_policy_tests {
+    use super::*;
+    use LocalDeviceKind::*;
+
+    type Row<'a> = (Option<LocalDeviceKind>, &'a [&'a str], Option<f32>, bool);
+
+    /// Every row of the A5 contract: legacy x8 gain only for an enrolled Echo
+    /// Show without uplink_leveled_v1, the silent-downlink drop only for one
+    /// without show_audible_gate_v1, nothing for anyone else.
+    #[test]
+    fn legacy_show_compensation_follows_enrollment_and_declared_features() {
+        let none: &[&str] = &[];
+        // The Hello wire strings, as the Show declares them.
+        let leveled = &["uplink_leveled_v1"];
+        let gated = &["show_audible_gate_v1"];
+        let both = &["uplink_leveled_v1", "show_audible_gate_v1"];
+        let rows: &[Row] = &[
+            (Some(EchoShow), none, Some(8.0), true),
+            (Some(EchoShow), leveled, None, true),
+            (Some(EchoShow), gated, Some(8.0), false),
+            (Some(EchoShow), both, None, false),
+            (Some(Dot), none, None, false),
+            (Some(Dot), both, None, false),
+            (Some(TestClient), none, None, false),
+            (Some(TestClient), both, None, false),
+            // Unenrolled, whatever device_id it claims in Hello.
+            (None, none, None, false),
+            (None, both, None, false),
+        ];
+        for &(kind, features, gain, drop) in rows {
+            let features: Vec<String> = features.iter().map(|f| (*f).into()).collect();
+            assert_eq!(
+                AudioPolicy::for_client(kind, &features),
+                AudioPolicy {
+                    uplink_gain: gain,
+                    drop_silent_downlink: drop,
+                },
+                "{kind:?} {features:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod reply_tests {
     use super::*;
     use futures_util::FutureExt;
@@ -888,6 +960,7 @@ mod reply_tests {
             reply_interrupt: true,
             device_volume: true,
             enrollment: None,
+            audio: AudioPolicy::default(),
             close: Arc::default(),
         }
     }
@@ -959,6 +1032,41 @@ mod reply_tests {
         let stuck = client(tx);
         assert!(!stuck.idle(None));
         assert!(stuck.close.notified().now_or_never().is_some());
+    }
+
+    /// Audit S3: the bridge's RMS<15 drop disagreed with the Show's own gate.
+    /// A Show that owns the gate gets every frame; a legacy enrolled Show
+    /// keeps the drop.
+    #[test]
+    fn silent_downlink_reaches_a_show_that_owns_its_audible_gate() {
+        let silent = vec![0u8; 640];
+        let delivered = |audio: AudioPolicy| {
+            let (tx, mut rx) = mpsc::channel(CLIENT_OUTBOUND_CAPACITY);
+            let mut state = BridgeState::default();
+            let mut show = client(tx);
+            show.reply_interrupt = false;
+            show.audio = audio;
+            state.clients.insert(5, show);
+            let kind = BackendKind::MuseGadgetCall;
+            state.reserve_call(5, kind, false);
+            state.call.as_mut().unwrap().phase = CallPhase::Active {
+                since: Instant::now(),
+            };
+            state.route_event(kind, BackendEvent::DownlinkPcm(silent.clone()));
+            rx.try_recv()
+                .ok()
+                .and_then(Outbound::into_message)
+                .map(|message| AudioFrame::decode(&message.into_data()).unwrap().pcm)
+        };
+        let features = |names: &[&str]| names.iter().map(|n| (*n).into()).collect::<Vec<_>>();
+        let show = Some(LocalDeviceKind::EchoShow);
+        let gated = AudioPolicy::for_client(show, &features(&["show_audible_gate_v1"]));
+        assert_eq!(delivered(gated), Some(silent.clone()));
+        assert_eq!(
+            delivered(AudioPolicy::for_client(None, &[])),
+            Some(silent.clone())
+        );
+        assert_eq!(delivered(AudioPolicy::for_client(show, &[])), None);
     }
 
     #[test]

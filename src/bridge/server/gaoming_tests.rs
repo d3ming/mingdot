@@ -1337,6 +1337,48 @@ async fn launch_enrolled_show() -> (
     (muse, address, stop, fixture)
 }
 
+/// A5 level gate: a legacy enrolled Show's uplink reaches the backend at x8
+/// (+18 dB), as before; one declaring uplink_leveled_v1, and an unenrolled
+/// client claiming an echo-show id, reach it unchanged. Hand values: 1000 x 8
+/// = 8000; 5000 x 8 = 40000 clamps to i16::MAX 32767.
+#[tokio::test]
+async fn uplink_gain_follows_show_enrollment_and_its_leveling_declaration() {
+    let (muse, address, shutdown, _fixture) = launch_enrolled_show().await;
+    let pcm = |samples: [i16; 2]| -> Vec<u8> {
+        samples
+            .repeat(160)
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect()
+    };
+    let input = pcm([1000, 5000]);
+    let turn = async |features: &[&str], device: &str, bearer: &str| {
+        let mut satellite =
+            connect_with_features(address, device, false, false, bearer, features).await;
+        start_when_free(&mut satellite).await;
+        state(&mut satellite, SessionState::Listening).await;
+        frame(&mut satellite, &input).await;
+        // MockMuse echoes the PCM it received as downlink.
+        let Message::Binary(packet) = receive(&mut satellite).await else {
+            panic!("expected the echoed uplink");
+        };
+        trigger(&mut satellite, TriggerAction::Stop).await;
+        state(&mut satellite, SessionState::Idle).await;
+        AudioFrame::decode(&packet).unwrap().pcm
+    };
+    let legacy = turn(&[], "fixture-show", "fixture-show-local").await;
+    assert_eq!(legacy, pcm([8000, i16::MAX]));
+    let leveled = turn(&["uplink_leveled_v1"], "fixture-show", "fixture-show-local").await;
+    assert_eq!(leveled, input);
+    let claimed = turn(&[], "echo-show-5", "local-test").await;
+    assert_eq!(claimed, input);
+    assert_eq!(
+        *muse.replay.lock().await,
+        vec![pcm([8000, i16::MAX]), input.clone(), input.clone()]
+    );
+    shutdown.send(()).unwrap();
+}
+
 /// Retries a start until the previous call has released the slot.
 async fn start_when_free(satellite: &mut Socket) {
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -1367,6 +1409,7 @@ async fn an_enrolled_reconnect_supersedes_its_stale_connection_without_waiting()
     let (muse, address, shutdown, _fixture) = launch_enrolled_show().await;
     let (admit, admission) = oneshot::channel();
     *muse.start_gate.lock().await = Some(admission);
+    // Leveled, so the echoed uplink below comes back without the legacy x8.
     let show = |address| {
         connect_with_features(
             address,
@@ -1374,7 +1417,7 @@ async fn an_enrolled_reconnect_supersedes_its_stale_connection_without_waiting()
             false,
             false,
             "fixture-show-local",
-            &[],
+            &["uplink_leveled_v1"],
         )
     };
     let mut stale = show(address).await;

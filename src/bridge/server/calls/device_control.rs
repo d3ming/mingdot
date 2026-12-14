@@ -60,6 +60,10 @@ impl EnrolledDevice {
     pub(in crate::bridge::server) fn matches(&self, id: &str) -> bool {
         self.id == id
     }
+
+    pub(in crate::bridge::server) fn kind(&self) -> LocalDeviceKind {
+        self.kind
+    }
 }
 
 /// In-process proof of origin, issued solely for a currently admitted call.
@@ -165,6 +169,8 @@ impl DeviceControl {
         let client = state.clients.get(&call.owner)?;
         origin.volume_supported = match origin.kind {
             LocalDeviceKind::Dot => true,
+            // A synthetic verifier owns no hardware.
+            LocalDeviceKind::TestClient => false,
             LocalDeviceKind::EchoShow => {
                 client.device_volume
                     && call
@@ -208,6 +214,7 @@ impl DeviceControl {
         drop(state);
         let dispatched_at = Instant::now();
         let receipt = match origin.kind {
+            LocalDeviceKind::TestClient => DeviceVolumeReceipt::status(Status::Unsupported),
             LocalDeviceKind::EchoShow => self.show_volume(origin, command).await,
             LocalDeviceKind::Dot => {
                 let worker = self.state.lock().await.dot_volume_worker.clone();

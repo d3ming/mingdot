@@ -15,6 +15,21 @@ max_call_duration_sec = 1800
 [bridge.routes]
 hey_muse = "muse-gadget-call"
 
+# Optional per-device enrollment. Each device gets its own bearer, kept in .env
+# under the named variable and never equal to auth_token_env. The table key is
+# the device_id the device sends in Hello. Kinds: "echo_show", "dot",
+# "test_client". The bridge picks audio handling from the kind, never from the
+# device_id. See docs/VOICE-DEVICE-CONTROL.md.
+# [bridge.local_devices.echo-show-5]
+# auth_token_env = "DOTDOT_SHOW_TOKEN"
+# label = "Kitchen Show"
+# kind = "echo_show"
+#
+# [bridge.local_devices.mingdot-e2e]
+# auth_token_env = "DOTDOT_E2E_TOKEN"
+# label = "Synthetic verifier"
+# kind = "test_client"
+
 [pipewire]
 mic_sink = "dotdot_mic_sink"
 mic_source = "dotdot_mic"

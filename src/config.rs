@@ -116,6 +116,9 @@ pub fn normalize_route_key(raw: &str) -> String {
 pub enum LocalDeviceKind {
     EchoShow,
     Dot,
+    /// A synthetic client such as tools/verify-show.py: no device controls,
+    /// no audio compensation.
+    TestClient,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

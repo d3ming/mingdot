@@ -424,6 +424,7 @@ async fn handle_connection(
             reply_interrupt: false,
             device_volume: false,
             enrollment: None,
+            audio: calls::AudioPolicy::default(),
             close: close.clone(),
         },
     );
@@ -472,6 +473,8 @@ async fn handle_connection(
                         features,
                         ..
                     }) => {
+                        let device_class = enrollment.as_ref().map(EnrolledDevice::kind);
+                        let audio = calls::AudioPolicy::for_client(device_class, &features);
                         let superseded = {
                             let mut state = shared.state.lock().await;
                             if let Some(profile) = enrollment.as_ref()
@@ -512,6 +515,7 @@ async fn handle_connection(
                             let client = state.clients.get_mut(&client_id).expect("checked above");
                             client.device_id = Some(device_id.clone());
                             client.enrollment = enrollment.clone();
+                            client.audio = audio;
                             client.accepts_downlink_24k = accepts_downlink_24k;
                             client.reply_interrupt = protocol_version == PROTOCOL_VERSION
                                 && features
@@ -521,7 +525,10 @@ async fn handle_connection(
                                 && features.iter().any(|feature| feature == "device_volume_v1");
                             superseded
                         };
-                        info!(%peer_addr, client_id, %device_id, protocol_version, muted, "Satellite Hello received");
+                        info!(%peer_addr, client_id, %device_id, protocol_version, muted, ?device_class,
+                            uplink_gain = ?audio.uplink_gain,
+                            drop_silent_downlink = audio.drop_silent_downlink,
+                            "Satellite Hello received");
                         for (old, old_close) in superseded {
                             info!(
                                 client_id,

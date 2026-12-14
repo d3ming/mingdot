@@ -8,6 +8,8 @@ Two modes, and the output says which one ran in its required "measures" field:
 synthetic (default): a separate WebSocket client sends macOS speech to the bridge. It measures
 the bridge and Muse, not the Show's mic, wake-word worker or speaker. The Show is never in the
 call, so its screenshot shows whatever the Show displays at the time (normally the idle clock).
+It connects as device_id "mingdot-e2e" with DOTDOT_E2E_TOKEN from .local/.env (the bearer of a
+test_client enrollment) when set, else the shared DOTDOT_TOKEN; measures.auth records which.
 
 show (--show-turn): a call owned by the Show itself. The verifier waits up to two minutes for a
 person at the Show to say "Hello Meta" and a question; it never plays audio itself. Timings come
@@ -51,7 +53,7 @@ FRAME_SECONDS = 0.020
 FRAME_SAMPLES = struct.Struct("<320h")
 UPLINK_HEADER = struct.Struct(">BI")
 LOUD_RMS = 300
-SPEECH_RMS = 300  # Fixture frames at or above this (before the /8 pre-scale) count as speech.
+SPEECH_RMS = 300  # Fixture frames at or above this count as speech.
 MIN_LOUD_FRAMES = 20
 MIN_MAX_RMS = 3000
 QUESTION = "Please tell me one short fun fact about the moon."
@@ -129,10 +131,10 @@ def schema_errors(value, schema, where="result"):
         f"{where}: expected {'/'.join(t.__name__ for t in types)}"]
 
 
-def read_token():
-    for line in (REPO / ".local/.env").read_text().splitlines():
+def read_env_token(lines, wanted):
+    for line in lines:
         name, sep, value = line.strip().removeprefix("export ").partition("=")
-        if sep and name.strip() == "DOTDOT_TOKEN":
+        if sep and name.strip() == wanted:
             try:
                 words = shlex.split(value, comments=True)
             except ValueError:
@@ -140,7 +142,16 @@ def read_token():
             if len(words) == 1 and words[0] and words[0].isascii() and words[0].isprintable():
                 return words[0]
             break
-    raise ValueError("Set a nonempty DOTDOT_TOKEN in .local/.env")
+    return None
+
+
+def read_token():
+    """Return (bearer, auth): the enrolled test-client bearer if set, else the shared one."""
+    lines = (REPO / ".local/.env").read_text().splitlines()
+    for name, auth in (("DOTDOT_E2E_TOKEN", "enrolled"), ("DOTDOT_TOKEN", "shared")):
+        if token := read_env_token(lines, name):
+            return token, auth
+    raise ValueError("Set a nonempty DOTDOT_E2E_TOKEN or DOTDOT_TOKEN in .local/.env")
 
 
 def rms(samples):
@@ -170,9 +181,9 @@ def speech_frames():
     spoken = [i for i, samples in enumerate(source_frames) if rms(samples) >= SPEECH_RMS]
     if not spoken:
         raise ValueError("macOS say produced no frame above the speech threshold")
-    # The bridge applies x8 to device ids starting with echo-show; pre-scale so the level matches.
-    frames = [FRAME_SAMPLES.pack(*(round(sample / 8) for sample in samples))
-              for samples in source_frames]
+    # Sent at its natural level. The bridge applies its legacy x8 Show gain only to an
+    # enrolled echo_show; this client is unenrolled or enrolled as a test_client.
+    frames = [FRAME_SAMPLES.pack(*samples) for samples in source_frames]
     return frames + [bytes(size)] * 50, spoken[-1]  # One second of silence for endpointing.
 
 
@@ -204,7 +215,7 @@ async def synthetic_turn(url, token, metrics, on_first_audio):
                        open_timeout=8, close_timeout=3, proxy=None) as ws:
         metrics["connect_ms"] = ms(connect_started, monotonic())
         await ws.send(json.dumps({
-            "type": "hello", "device_id": "echo-show-5-e2e",
+            "type": "hello", "device_id": "mingdot-e2e",
             "protocol_version": 1, "muted": False,
         }))
         welcome = control(await asyncio.wait_for(ws.recv(), 5))
@@ -470,7 +481,7 @@ def main():
     result = {
         "schema_version": SCHEMA_VERSION,
         "mode": args.mode,
-        "measures": MEASURES[args.mode],
+        "measures": dict(MEASURES[args.mode]),
         "voice": voice,
         "show": None,
         "screenshot": {"path": None, "show_phase": None,
@@ -488,7 +499,8 @@ def main():
             result["screenshot"]["captured_after_first_audio_ms"] = lag
             result["screenshot"]["show_phase"] = "speaking"
         else:
-            asyncio.run(synthetic_turn(args.bridge, read_token(), voice, grab.start))
+            token, result["measures"]["auth"] = read_token()
+            asyncio.run(synthetic_turn(args.bridge, token, voice, grab.start))
             result["screenshot"]["captured_after_first_audio_ms"] = 0
             result["screenshot"]["show_phase"] = "not_in_call"
 
