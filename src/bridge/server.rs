@@ -360,6 +360,7 @@ async fn handle_connection(
     shared.state.lock().await.clients.insert(
         client_id,
         Satellite {
+            device_id: None,
             tx: out_tx.clone(),
             muted: None,
             accepts_downlink_24k: false,
@@ -387,6 +388,7 @@ async fn handle_connection(
                     }) => {
                         if let Some(client) = shared.state.lock().await.clients.get_mut(&client_id)
                         {
+                            client.device_id = Some(device_id.clone());
                             client.accepts_downlink_24k = accepts_downlink_24k;
                         }
                         info!(%peer_addr, client_id, %device_id, protocol_version, muted, "Satellite Hello received");

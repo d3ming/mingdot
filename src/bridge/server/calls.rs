@@ -2,11 +2,26 @@ use super::*;
 use tokio::sync::oneshot;
 
 pub(super) struct Satellite {
+    pub(super) device_id: Option<String>,
     pub(super) accepts_downlink_24k: bool,
     // None preserves the legacy behavior of a trigger before Hello, but does
     // not authorize Gaoming capture before the satellite declares its mute state.
     pub(super) muted: Option<bool>,
     pub(super) tx: mpsc::Sender<Message>,
+}
+
+const ECHO_SHOW_UPLINK_GAIN: f32 = 8.0; // +18 dB to match TECHO5's +21 dB Assist leveling
+
+fn is_echo_show(device_id: Option<&str>) -> bool {
+    device_id.is_some_and(|id| id.starts_with("echo-show"))
+}
+
+fn apply_pcm16_gain(pcm: &mut [u8], factor: f32) {
+    for chunk in pcm.as_chunks_mut::<2>().0 {
+        let sample = i16::from_le_bytes(*chunk) as f32;
+        let boosted = (sample * factor).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        *chunk = boosted.to_le_bytes();
+    }
 }
 
 impl Satellite {
@@ -503,15 +518,18 @@ impl SharedState {
         }
     }
 
-    pub(super) async fn uplink(&self, owner: u64, pcm: Vec<u8>) {
-        let call_id = {
+    pub(super) async fn uplink(&self, owner: u64, mut pcm: Vec<u8>) {
+        let (call_id, boost_show) = {
             let mut state = self.state.lock().await;
-            if state
-                .clients
-                .get(&owner)
-                .is_none_or(|c| c.muted == Some(true))
-            {
+            let Some(client) = state.clients.get(&owner) else {
                 return;
+            };
+            if client.muted == Some(true) {
+                return;
+            }
+            let boost_show = is_echo_show(client.device_id.as_deref());
+            if boost_show {
+                apply_pcm16_gain(&mut pcm, ECHO_SHOW_UPLINK_GAIN);
             }
             if let Some(pending) = state.preflight.as_mut() {
                 if pending.client_id == owner {
@@ -522,8 +540,9 @@ impl SharedState {
             let Some(call) = state.call.as_ref().filter(|c| c.owner == owner) else {
                 return;
             };
-            call.id
+            (call.id, boost_show)
         };
+        let _ = boost_show;
         let _transition = self.call_mutex.lock().await;
         let kind = {
             let mut state = self.state.lock().await;
