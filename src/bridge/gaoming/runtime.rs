@@ -765,6 +765,45 @@ async fn ha_result(
 mod tests {
     use super::*;
 
+    /// Exercise the production parser and receipt validation with an
+    /// in-memory state. No worker is constructed and no command is sent.
+    #[tokio::test]
+    async fn show_ha_read_and_dry_run_write() {
+        for (utterance, write, expected) in [
+            ("is office light on", false, "off"),
+            ("turn on office light", true, "on"),
+        ] {
+            let parsed = super::super::intent::parse(utterance, None).unwrap();
+            assert_eq!(parsed.writes(), write);
+            let Intent::Ha(target, action, value) = parsed else {
+                panic!("not HA")
+            };
+            let fixture = HaResponse {
+                status: "done".into(),
+                entities: vec![HaEntity {
+                    status: "done".into(),
+                    entity_id: "fixture".into(),
+                    after: Some(EntityState {
+                        state: expected.into(),
+                        brightness_pct: None,
+                    }),
+                }],
+            };
+            let result = ha_result(
+                target,
+                action,
+                value,
+                Some(fixture),
+                async || panic!("unexpected readback"),
+                Instant::now(),
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(result.result, "verified");
+            assert_eq!(result.phrase, Phrase::Ha(target, expected));
+        }
+    }
+
     #[test]
     fn ha_ssh_uses_only_the_canonical_mars_stream() {
         let command = ha_ssh_command("executor-test");

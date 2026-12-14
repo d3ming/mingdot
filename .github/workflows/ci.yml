@@ -38,5 +38,8 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Check Show verifier safety and result gates
+        run: python3 -m unittest discover -s tools -p 'test_show*.py'
+
       - name: Run tests
         run: cargo test --all-targets

@@ -3,7 +3,10 @@
 
 Run with uv run --with websockets --with pillow tools/verify-show.py --help.
 
-Two modes, and the output says which one ran in its required "measures" field:
+Use --regression for silent KWS, loopback and native checks. --promotion
+adds long negatives and requires fresh hardware proof. --acoustic requires a
+separate operator release, a private plan and a live household interlock.
+See docs/SHOW-VERIFICATION.md. Existing live modes follow.
 
 synthetic (default): a separate WebSocket client sends macOS speech to the bridge. It measures
 the bridge and Muse, not the Show's mic, wake-word worker or speaker. The Show is never in the
@@ -158,12 +161,13 @@ def rms(samples):
     return math.sqrt(sum(sample * sample for sample in samples) / len(samples))
 
 
-def speech_frames():
-    """Return (frames, index of the last frame containing speech)."""
+def render_speech(text, voice="Samantha", rate=None):
+    """Render generated test speech to a file, never the default speaker."""
     with tempfile.TemporaryDirectory() as work:
         source, converted = Path(work) / "speech.aiff", Path(work) / "speech.wav"
-        subprocess.run(["/usr/bin/say", "-v", "Samantha", "-o", source, QUESTION],
-                       check=True, timeout=15)
+        subprocess.run(["/usr/bin/say", "-v", voice, "-o", source,
+                        *(["-r", str(rate)] if rate else []), text],
+                       check=True, timeout=15, stderr=subprocess.DEVNULL)
         subprocess.run(
             ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1",
              source, converted],
@@ -175,6 +179,12 @@ def speech_frames():
             pcm = audio.readframes(audio.getnframes())
     if not pcm:
         raise ValueError("macOS say produced no audio")
+    return pcm
+
+
+def speech_frames():
+    """Return (frames, index of the last frame containing speech)."""
+    pcm = render_speech(QUESTION)
     size = FRAME_SAMPLES.size
     pcm += bytes(-len(pcm) % size)
     source_frames = list(FRAME_SAMPLES.iter_unpack(pcm))
@@ -457,8 +467,12 @@ def error_summary(error):
 
 
 def main():
+    if any(flag in sys.argv[1:] for flag in ("--regression", "--promotion", "--acoustic")):
+        from show_regression import run
+        return run(render_speech, ssh_args, SHOW_LOG)
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.allow_abbrev = False
     parser.add_argument("--bridge", required=True, help="Bridge WebSocket URL (ws://IPv4:port/ws)")
     parser.add_argument("--show", required=True, type=ipaddress.IPv4Address, help="Show IPv4 address")
     parser.add_argument("--show-turn", action="store_true",

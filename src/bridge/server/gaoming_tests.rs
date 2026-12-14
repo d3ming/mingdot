@@ -1556,3 +1556,87 @@ async fn disconnect_while_connecting_frees_the_call_slot() {
     assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
     shutdown.send(()).unwrap();
 }
+
+/// A verifier batch contains a keyword-worker byte and 400 ms of 16 kHz
+/// post-trigger microphone PCM per hit. No listener outside loopback,
+/// credentials, provider, or household services are involved.
+#[tokio::test]
+async fn show_pcm_regression() {
+    const RECORD: usize = 1 + 20 * FRAME_BYTES;
+    let mut sample = vec![3];
+    sample.extend(1600_i16.to_le_bytes().repeat(320 * 20));
+    let bytes = match std::env::var_os("DOTDOT_TEST_SHOW_PCM") {
+        None => sample,
+        Some(path) => {
+            let file = std::fs::File::open(path).unwrap();
+            let mut input = Vec::new();
+            use std::io::Read;
+            file.take(8 * 1024 * 1024).read_to_end(&mut input).unwrap();
+            input
+        }
+    };
+    assert!(!bytes.is_empty() && bytes.len().is_multiple_of(RECORD));
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let mut show = connect_with_features(
+        address,
+        "fixture-show",
+        false,
+        false,
+        "local-test",
+        &[
+            "reply_interrupt_v1",
+            "device_volume_v1",
+            "show_audible_gate_v1",
+            "uplink_leveled_v1",
+            "reply_pause_2s_v1",
+        ],
+    )
+    .await;
+    let mut results = Vec::new();
+    for (turn, row) in bytes.as_chunks::<RECORD>().0.iter().enumerate() {
+        let keyword = match row[0] {
+            2 => "hello_meta",
+            3 => "hey_meta",
+            _ => panic!("unknown wake"),
+        };
+        let pcm = &row[1..];
+        assert!(crate::protocol::compute_pcm16_rms(pcm) >= 300.);
+        let at = Instant::now();
+        send(
+            &mut show,
+            ControlMessage::Trigger {
+                action: TriggerAction::Start,
+                source: TriggerSource::WakeWord,
+                keyword: Some(keyword.into()),
+            },
+        )
+        .await;
+        state(&mut show, SessionState::Connecting).await;
+        assert!(
+            matches!(read_control(&mut show).await,ControlMessage::ReplyContext{call_id,reply_epoch:1} if call_id==turn as u64)
+        );
+        frame(&mut show, &pcm[..FRAME_BYTES]).await;
+        state(&mut show, SessionState::Listening).await;
+        let listening = at.elapsed().as_micros();
+        expect_audio(&mut show, AudioFrameKind::Downlink, &pcm[..FRAME_BYTES]).await;
+        let audio = at.elapsed().as_micros();
+        for chunk in pcm[FRAME_BYTES..].as_chunks::<FRAME_BYTES>().0 {
+            frame(&mut show, chunk).await;
+            expect_audio(&mut show, AudioFrameKind::Downlink, chunk).await;
+        }
+        trigger(&mut show, TriggerAction::Stop).await;
+        state(&mut show, SessionState::Idle).await;
+        results.push((listening, audio));
+    }
+    let n = results.len();
+    assert_eq!(muse.starts.load(Ordering::Relaxed), n);
+    assert_eq!(muse.stops.load(Ordering::Relaxed), n);
+    assert_eq!(muse.replay.lock().await.len(), n * 20);
+    shutdown.send(()).unwrap();
+    println!("SHOW_LOOP={}", serde_json::to_string(&results).unwrap());
+}
