@@ -193,6 +193,54 @@ class AcousticSafety(unittest.TestCase):
         m.event(5, "bridge state state=speaking")
         self.assertEqual(m.speak, 5)
 
+    def test_interrupt_requires_fresh_speech_playback_and_explicit_end(self):
+        m = Monitor.__new__(Monitor)
+        m.plan = {"scenario": "interrupt"}
+        m.wake, m.listen, m.speak = 1, 2, 3
+        m.phase = "answer"
+        m.action = m.next_epoch = None
+        m.local_only = m.listening_again = m.next_playback = False
+        m.event(4, "local playback fenced action=1 generation=21 flush_us=7")
+        for text in (
+            "reply interrupt result status=call_closed",
+            "bridge state state=idle",
+            "local playback fenced action=2 generation=21",
+        ):
+            with self.assertRaises(Stop):
+                m.event(4.1, text)
+        m.event(4.2, "reply interrupt result status=local_only")
+        m.event(4.3, "bridge state state=listening")
+        m.phase = "followup"
+        with self.assertRaises(Stop):
+            m.event(5, "next speech accepted generation=22 epoch=3")
+        m.event(5, "next speech accepted generation=21 epoch=3")
+        with self.assertRaises(Stop):
+            m.event(8, "post-interrupt playback generation=21 epoch=2")
+        m.event(8, "post-interrupt playback generation=21 epoch=3")
+        m.phase = "teardown"
+        m.event(9, "local playback fenced action=2 generation=21 flush_us=5")
+        self.assertTrue(m.next_playback and m.action == 2)
+
+    def test_interrupt_bridge_requires_same_call_until_explicit_end(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "events"
+            path.touch()
+            b = BridgeEvents(path, "hello_meta")
+            b.event("realtime voice call is live reply_pause=true", True)
+            b.event("Voice call started source=wakeword keyword=hello_meta", True)
+            with self.assertRaises(Stop):
+                b.event("Voice call stopped reason=reply_interrupted", True)
+            b.event("Reply interrupted; microphone still active", True)
+            with self.assertRaises(Stop):
+                b.event("Voice call stopped reason=trigger_stop:wakeword", True)
+            b.event("Interrupted call accepted next speech", True)
+            with self.assertRaises(Stop):
+                b.event("Voice call stopped reason=remote_end", True)
+            with self.assertRaises(Stop):
+                b.event("realtime voice call is live reply_pause=true", True)
+            b.event("Voice call stopped reason=trigger_stop:wakeword", True)
+            self.assertTrue(b.resumed and b.stopped)
+
     def test_correlate_new_bridge_lines_only(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "events"
@@ -234,7 +282,8 @@ class AcousticSafety(unittest.TestCase):
                     at=time.time(),
                     status="pass",
                     clean_end=True,
-                    action=1 if scenario == "interrupt" else 2,
+                    action=2,
+                    same_call_next_turn=scenario == "interrupt",
                     barges=int(scenario == "barge"),
                     trigger_to_listening_ms=500,
                     first_audio_ms=5000,
@@ -257,6 +306,8 @@ class AcousticSafety(unittest.TestCase):
             gates = hardware_gates(cfg, self.hashes)
             self.assertTrue(all(r["status"] == "pass" for r in gates.values()))
             self.assertEqual(len(gates["room_hey_meta"]["by_condition"]), 2)
+            receipt("hey_meta", "interrupt", 1, same_call_next_turn=False)
+            self.assertEqual(hardware_gates(cfg, self.hashes)["room_interrupt"]["status"], "fail")
             receipt("hey_meta", "barge", 1, measured_drain_ms=155)
             receipt("hey_meta", "endpoint", 1, quiet_lower_bound_ms=2000)
             receipt("hey_meta", "negative", 1, status="fail")

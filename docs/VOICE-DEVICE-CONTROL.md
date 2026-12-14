@@ -10,27 +10,31 @@ and executor policy.
 
 ## Reply interruption
 
-Opt in on Hello with `features: ["reply_interrupt_v1"]`. The bridge sends
-`reply_context` with numeric `call_id` and `reply_epoch` before scoped PCM.
-Zero is a valid call ID. A client drains its own reply audio on interruption,
-then sends `reply_interrupt` with those values and a numeric `request_id`.
-`reply_interrupt_result` echoes all three fields. Legacy clients keep their
-existing message and PCM order.
+The Show advertises `reply_interrupt_v2`, `reply_pause_2s_v1`,
+`uplink_leveled_v1` and `show_audible_gate_v1` together. The bridge sends
+`reply_context` before scoped PCM. It carries a numeric `call_id` (zero is
+valid) and `reply_epoch`. Each confirmed Muse speech start clears unsent
+provider audio and advances the epoch in the same ordered stream as PCM.
 
-No backend can yet mark where a new reply begins, so the owner's interrupt
-ends the call. The bridge drops queued and later reply PCM and later uplink,
-answers `call_closed`, stops the backend call, then sends
-`{"type":"state","state":"idle","reason":"reply_interrupted"}`. The result
-always precedes that Idle; a client starts a new call with a fresh trigger.
-This applies while the call is still connecting too, so the backend never
-hears a user whose client has already fenced playback. The native client
-must cancel its own playback before sending the interrupt, because audio
-already delivered over the socket cannot be withdrawn. Later interrupts for
-that call, a foreign socket and a stale call get `superseded`. The bridge no
-longer sends `local_only`. If the bridge can't queue the context, it
-withholds scoped PCM and volume requests. Explicit Trigger Stop still ends
-the call. Natural backend termination also quiesces its producer and drains
-the backend event queue before another device can start.
+Interrupt immediately drains the Show's current playback, returns to
+Listening and leaves the microphone open. The Show sends `reply_interrupt`
+with the call ID, epoch and numeric request ID. The bridge rejects stale
+or foreign requests with `superseded`. For an active match it cancels the
+queued output for that epoch, answers `local_only` and forwards new input
+on the same call. This result confirms suppression of playback. Provider
+generation and other work can continue.
+
+Only a new provider speech boundary releases the interrupted reply gate.
+Late PCM, gaps and Speaking messages cannot release it. If the provider
+withholds speech events, later output stays suppressed. End Call sends
+Trigger Stop. Mute, transport failure, timeout or a provider hang-up can
+still terminate a call.
+
+Upgrade and verify the pair together. Version 1 clients permanently fence
+their microphone on Interrupt. The legacy bridge contract for those
+clients returns `call_closed` and Idle. A version 2 Show never advertises
+version 1. With an old bridge it receives no reply context and can only
+silence playback locally. Neither mixed pair qualifies for release.
 
 ### Speech during playback
 
@@ -42,7 +46,7 @@ keep their existing timing.
 The Show keeps echo suppression on while playing an answer. Sustained
 post-cancellation sound must coincide with the canceller's fresh near-voice
 decision to drain the Show's own player and reopen the microphone. This
-keeps the call alive. The manual Interrupt button still ends the call.
+keeps the call alive. A manual Interrupt also drains the active reply.
 
 The Muse bridge waits for more than two seconds of both elapsed time and
 quiet microphone samples before releasing Speaking and reply audio. It
@@ -78,7 +82,7 @@ The bridge exposes no new listener or Muse tool ingress. A client still
 needs authenticated tool delivery with the provider's exact call ID.
 Named cross-device targeting is outside this contract.
 
-The enrolled Show opts in with both `reply_interrupt_v1` and
+The enrolled Show opts in with the reply features above and
 `device_volume_v1`. The bridge sends `device_volume_request` with the call
 ID, request ID, `action` and optional `value`, and correlates only a
 `device_volume_result` from that socket. Native snapshots contain `step`,

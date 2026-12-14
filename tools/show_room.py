@@ -23,7 +23,7 @@ PROMPTS = {
     "wake": (),
     "endpoint": ("What is seven plus", "five?"),
     "barge": ("Count slowly from one to ten.", "Stop counting. What is two plus two?"),
-    "interrupt": ("Count slowly from one to ten.",),
+    "interrupt": ("Count slowly from one to ten.", "What is seven plus five?"),
     "negative": (),
 }
 
@@ -104,6 +104,7 @@ class BridgeEvents:
         self.identity = (st.st_dev, st.st_ino)
         self.position = st.st_size
         self.started = self.admitted = self.stopped = False
+        self.interrupted = self.resumed = False
 
     def poll(self, armed):
         st = self.path.stat()
@@ -137,7 +138,19 @@ class BridgeEvents:
             ):
                 raise Stop("unexpected bridge call")
             self.started = True
+        if "reason=reply_interrupted" in line or "Reply interrupted; closing call" in line:
+            raise Stop("Interrupt ended the call")
+        if "Reply interrupted; microphone still active" in line:
+            if not self.started or self.interrupted or self.stopped:
+                raise Stop("unexpected interrupt")
+            self.interrupted = True
+        if "Interrupted call accepted next speech" in line:
+            if not self.interrupted or self.resumed or self.stopped:
+                raise Stop("missing interrupt or duplicate next turn")
+            self.resumed = True
         if "Voice call stopped" in line:
+            if self.interrupted and (not self.resumed or "trigger_stop:wakeword" not in line):
+                raise Stop("explicit End Call missing after follow-up")
             if not self.started or self.stopped:
                 raise Stop("unexpected bridge stop")
             self.stopped = True
@@ -154,6 +167,8 @@ class Monitor:
         self.listen = None
         self.speak = None
         self.action = None
+        self.turn = self.next_epoch = None
+        self.local_only = self.listening_again = self.next_playback = False
         self.barges = None
         self.timing = None
         self.ended = False
@@ -238,6 +253,13 @@ class Monitor:
             value = text.split("state=")[1].split()[0]
             if self.wake is None:
                 raise Stop("foreign call")
+            if self.plan.get("scenario") == "interrupt" and self.action == 1:
+                if value in ("idle", "connecting", "error"):
+                    raise Stop("lost original call after interrupt")
+                if value == "listening" and self.local_only:
+                    self.listening_again = True
+                if value == "speaking" and self.listening_again and not self.next_epoch:
+                    raise Stop("old reply returned before new speech")
             if value == "listening" and self.listen is None:
                 self.listen = at
             if value == "speaking" and self.speak is None:
@@ -245,7 +267,47 @@ class Monitor:
                     raise Stop("unexpected early reply")
                 self.speak = at
         elif text.startswith("local playback fenced"):
-            self.action = int(re.search(r"action=(\d+)", text)[1])
+            action = int(re.search(r"action=(\d+)", text)[1])
+            generation = int(re.search(r"generation=(\d+)", text)[1])
+            if action == 1:
+                if (
+                    self.plan["scenario"] != "interrupt"
+                    or self.speak is None
+                    or self.action is not None
+                    or at < self.speak
+                ):
+                    raise Stop("unexpected interrupt tap")
+                self.turn = generation
+            elif self.plan["scenario"] == "interrupt" and (
+                self.turn != generation or not self.next_playback
+            ):
+                raise Stop("End Call before same-call reply")
+            self.action = action
+        elif text.startswith("reply interrupt result"):
+            if self.action != 1 or self.local_only or "status=local_only" not in text:
+                raise Stop("Interrupt did not preserve the call")
+            self.local_only = True
+        elif (
+            text.startswith(("next speech accepted", "post-interrupt playback"))
+            and self.plan["scenario"] == "interrupt"
+        ):
+            generation = int(re.search(r"generation=(\d+)", text)[1])
+            epoch = int(re.search(r"epoch=(\d+)", text)[1])
+            if (
+                self.phase != "followup"
+                or generation != self.turn
+                or not self.listening_again
+                or self.action != 1
+            ):
+                raise Stop("unrelated or premature second turn")
+            if text.startswith("next speech accepted"):
+                if self.next_epoch is not None:
+                    raise Stop("unexpected extra speech")
+                self.next_epoch = epoch
+            elif epoch == self.next_epoch:
+                self.next_playback = True
+            else:
+                raise Stop("next reply on wrong epoch")
         elif text.startswith("turn ended"):
             self.ended = True
             match = re.search(r"local_barges=(\d+)", text)
@@ -357,6 +419,18 @@ def trial(cfg, plan, hashes, clips, args, show_log):
         if scenario != "wake":
             monitor.phase = "answer"
             monitor.wait(12, lambda s: monitor.speak is not None)
+        if scenario == "interrupt":
+            monitor.wait(
+                12,
+                lambda s: (
+                    monitor.listening_again
+                    and monitor.bridge.interrupted
+                    and s.get("test_owned") is True
+                ),
+            )
+            monitor.phase = "followup"
+            monitor.play(clips[2])
+            monitor.wait(12, lambda s: monitor.next_playback and monitor.bridge.resumed)
         if scenario == "barge":
             monitor.phase = "overlap"
             monitor.play(clips[2])
@@ -374,7 +448,7 @@ def trial(cfg, plan, hashes, clips, args, show_log):
         t = monitor.timing
         listen = t["listening_ms"]
         audio = t["first_audible_play_ms"]
-        expected_action = 1 if scenario == "interrupt" else 2
+        expected_action = 2
         ok = (
             monitor.action == expected_action
             and 0 <= listen < POLICY["trigger_ms"]
@@ -399,7 +473,16 @@ def trial(cfg, plan, hashes, clips, args, show_log):
             first = min(monitor.speak, monitor.offset + (t["wake_ms"] + audio) / 1000)
             row["quiet_lower_bound_ms"] = math.floor((first - question_end) * 1000 - skew)
             ok &= row["quiet_lower_bound_ms"] > POLICY["quiet_ms"]
-        if scenario == "barge":
+        if scenario == "interrupt":
+            row["same_call_next_turn"] = bool(
+                monitor.local_only
+                and monitor.listening_again
+                and monitor.next_playback
+                and monitor.bridge.resumed
+                and state.get("next_answer_correct") is True
+            )
+            ok &= row["same_call_next_turn"]
+        if scenario in ("barge", "interrupt"):
             # Never substitute the local button flush time for audible drain.
             delay = state.get("measured_drain_ms")
             if type(delay) not in (int, float) or not 0 <= delay < 10000:
@@ -473,7 +556,7 @@ def valid_measurement(row):
         return True
     if (
         not row.get("clean_end")
-        or row.get("action") != (1 if mode == "interrupt" else 2)
+        or row.get("action") != 2
         or not 0 <= row["trigger_to_listening_ms"] < POLICY["trigger_ms"]
         or row["barges"] != int(mode == "barge")
     ):
@@ -483,11 +566,13 @@ def valid_measurement(row):
         and not row["trigger_to_listening_ms"] <= row["first_audio_ms"] < POLICY["first_audio_ms"]
     ):
         return False
-    if mode == "barge":
+    if mode == "interrupt" and row.get("same_call_next_turn") is not True:
+        return False
+    if mode in ("barge", "interrupt"):
         return 0 <= row["measured_drain_ms"] < POLICY["drain_ms"]
     if mode == "endpoint":
         return row["quiet_lower_bound_ms"] > POLICY["quiet_ms"]
-    return mode in ("wake", "interrupt")
+    return mode == "wake"
 
 
 def hardware_gates(cfg, hashes):

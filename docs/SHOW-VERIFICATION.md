@@ -106,7 +106,7 @@ may provision the following inputs. Missing inputs keep playback off.
   `test_owned`. Never substitute constant flags. Require positive ownership
   before any follow-up audio. A stale interlock or lost monitor stops playback.
 - The observer supplies measured `clock_uncertainty_ms` for the endpoint
-  trial and independent `measured_drain_ms` for barge-in. A local buffer
+  trial and independent `measured_drain_ms` for barge-in and Interrupt. A local buffer
   drain cannot substitute for acoustic evidence. This observer and calibration
   are site prerequisites. Without them the affected trials cannot pass.
 
@@ -123,7 +123,15 @@ local stimulus does not end an already admitted remote call.
 | negative | A household phrase with no accepted wake |
 | endpoint | A short math question split by 1.5 s, then over 2 s before reply |
 | barge | Generated interruption over counting, exactly one local barge and measured drain below 150 ms |
-| interrupt | Operator presses Interrupt during counting and checks teardown |
+| interrupt | Operator presses Interrupt mid-count. A generated follow-up must receive a new answer on the original call, then the operator presses End Call |
+
+The Interrupt trial requires one admitted call, a local drain, a matching
+`local_only` response, Listening, a provider-confirmed speech boundary and
+a fresh playback event on the same Show turn. The operator measures
+acoustic drain below 150 ms and sets `next_answer_correct` in the final
+interlock only after hearing the correct answer to the generated question. Reject a
+closure, second trigger, another call or a mismatched reply. End Call
+must be a separate action after the follow-up. Do not save transcripts.
 
 Require at least 20 wake trials per alias, 95% success, one clean pass
 for each additional scenario and no failures in those scenarios. Receipts

@@ -367,6 +367,7 @@ async fn show_pause_holds_speaking_and_pcm_discards_old_answer_and_keeps_uplink(
             ..
         })
     ));
+    let mut boundaries = 0;
     let mut resumed = Instant::now();
     let mut clock = tokio::time::interval(Duration::from_millis(20));
     for i in 0..=155 {
@@ -379,6 +380,11 @@ async fn show_pause_holds_speaking_and_pcm_discards_old_answer_and_keeps_uplink(
             .await
             .unwrap();
         if let Ok(event) = rx.try_recv() {
+            if matches!(event, BackendEvent::SpeechStarted) {
+                boundaries += 1;
+                continue;
+            }
+            assert_eq!(boundaries, 2);
             assert!(matches!(
                 event,
                 BackendEvent::State {

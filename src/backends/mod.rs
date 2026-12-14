@@ -35,6 +35,8 @@ pub enum BackendEvent {
     },
     Earcon(String),
     InputHold(bool),
+    /// A real provider input boundary, after its unsent old output is drained.
+    SpeechStarted,
     Error {
         code: String,
         message: String,

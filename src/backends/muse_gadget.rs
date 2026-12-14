@@ -2152,6 +2152,9 @@ impl VoiceBackend for MuseGadgetBackend {
                                                     downlink_queue.clear();
                                                     queued_speech = 0;
                                                     downlink_24k_buf.clear();
+                                                    if pause.is_some() && let Some(tx) = &events_tx {
+                                                        let _ = tx.send(BackendEvent::SpeechStarted).await;
+                                                    }
                                                     if speaking {
                                                         speaking = false;
                                                         if let Some(tx) = &events_tx {

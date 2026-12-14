@@ -422,6 +422,7 @@ async fn handle_connection(
             muted: None,
             accepts_downlink_24k: false,
             reply_interrupt: false,
+            resume_interrupt: false,
             device_volume: false,
             enrollment: None,
             audio: calls::AudioPolicy::default(),
@@ -517,10 +518,14 @@ async fn handle_connection(
                             client.enrollment = enrollment.clone();
                             client.audio = audio;
                             client.accepts_downlink_24k = accepts_downlink_24k;
-                            client.reply_interrupt = protocol_version == PROTOCOL_VERSION
-                                && features
-                                    .iter()
-                                    .any(|feature| feature == "reply_interrupt_v1");
+                            // V2 peers advertise only v2. On an older bridge they
+                            // never get a context for a destructive v1 request.
+                            client.resume_interrupt = protocol_version == PROTOCOL_VERSION
+                                && audio.reply_pause
+                                && features.iter().any(|f| f == "reply_interrupt_v2");
+                            client.reply_interrupt = client.resume_interrupt
+                                || (protocol_version == PROTOCOL_VERSION
+                                    && features.iter().any(|f| f == "reply_interrupt_v1"));
                             client.device_volume = client.reply_interrupt
                                 && features.iter().any(|feature| feature == "device_volume_v1");
                             shared.publish_standby(&state);

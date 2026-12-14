@@ -21,6 +21,7 @@ POLICY = {
     "quiet_ms": 2000,
     "drain_ms": 150,
     "negative_minutes": 60,
+    "interrupt_same_call": True,
 }
 FILES = ("bridge_binary", "show_binary", "keywords")
 
@@ -90,7 +91,7 @@ def native_metrics(output):
             ok
             and {
                 "TestLocalInterruptFencesAudioBeforeResult",
-                "TestCallClosedInterruptEndsTheTurnInEitherOrder",
+                "TestInterruptKeepsCallAndAcceptsNextUtterance",
             }.issubset(passed)
         ),
         "native_volume_readback": gate(
@@ -168,7 +169,7 @@ def bridge_metrics(output, batch_count):
         ),
         "ha_read_dry_write": gate("show_ha_read_and_dry_run_write" in passed, physical_writes=0),
         "bridge_interrupt": gate(
-            "reply_interrupt_closes_the_call_and_a_new_wake_starts_fresh" in passed
+            "show_interrupt_mid_reply_accepts_next_turn_on_same_call" in passed
         ),
         "dot_compatibility": gate(
             {

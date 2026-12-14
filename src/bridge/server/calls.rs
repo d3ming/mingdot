@@ -13,6 +13,7 @@ pub(super) struct Satellite {
     pub(super) muted: Option<bool>,
     pub(super) tx: mpsc::Sender<Outbound>,
     pub(super) reply_interrupt: bool,
+    pub(super) resume_interrupt: bool,
     pub(super) device_volume: bool,
     pub(super) enrollment: Option<EnrolledDevice>,
     pub(super) audio: AudioPolicy,
@@ -129,8 +130,10 @@ struct Call {
     phase: CallPhase,
     state: SessionState,
     last_activity: Instant,
-    // The current backends cannot identify a new reply after a local interruption,
-    // so an owner's interrupt fences this epoch and ends the whole call.
+    // V2 tracks only provider-confirmed speech boundaries. A timer, an
+    // output gap or another Speaking state cannot release a stopped reply.
+    reply_epoch: u64,
+    awaiting_speech: bool,
     reply_cancelled: Option<Arc<AtomicBool>>,
     // Set by an owner's reply interrupt: the call is ending, whatever its phase.
     interrupted: bool,
@@ -235,6 +238,8 @@ impl BridgeState {
                 .reply_interrupt
                 .then(|| Arc::new(AtomicBool::new(false))),
             interrupted: false,
+            awaiting_speech: false,
+            reply_epoch: FIRST_REPLY_EPOCH,
             input_held: None,
             muse_call_id: None,
             origin: self.clients[&owner]
@@ -267,11 +272,8 @@ impl BridgeState {
         }
     }
 
-    /// Returns the call to end. Until a backend can mark reply boundaries, an
-    /// owner's interrupt fences reply audio and closes the call: keeping it
-    /// open would drop all later uplink and state while the satellite waits.
-    /// While Starting the same applies (the fence keeps uplink from reaching
-    /// the backend, and the queued stop runs once admission settles).
+    /// V2 stops only the current reply. V1 clients permanently disable
+    /// their mic on interrupt, so only that legacy protocol needs teardown.
     pub(super) fn interrupt_reply(
         &mut self,
         owner: u64,
@@ -284,7 +286,30 @@ impl BridgeState {
             return None;
         }
         let mut close = None;
+        let mut listening = false;
         let status = match self.call.as_mut() {
+            Some(call) if client.resume_interrupt => {
+                if call.owner != owner
+                    || call.id != call_id
+                    || call.reply_epoch != reply_epoch
+                    || call.kind != BackendKind::MuseGadgetCall
+                    || !matches!(call.phase, CallPhase::Active { .. })
+                    || call.state == SessionState::Idle
+                    || call.fenced()
+                {
+                    ReplyInterruptStatus::Superseded
+                } else if let Some(fence) = &call.reply_cancelled {
+                    fence.store(true, Ordering::Release);
+                    call.awaiting_speech = true;
+                    call.state = SessionState::Listening;
+                    call.last_activity = Instant::now();
+                    listening = true;
+                    info!("Reply interrupted; microphone still active");
+                    ReplyInterruptStatus::LocalOnly
+                } else {
+                    ReplyInterruptStatus::Unsupported
+                }
+            }
             Some(call)
                 if call.owner == owner
                     && call.id == call_id
@@ -314,6 +339,9 @@ impl BridgeState {
                 status,
             },
         );
+        if listening {
+            self.send_state(owner, SessionState::Listening, None);
+        }
         close
     }
 
@@ -398,6 +426,35 @@ impl BridgeState {
                     }
                 }
                 self.downlink_seq = self.downlink_seq.wrapping_add(1);
+            }
+            BackendEvent::SpeechStarted => {
+                if let Some(client) = self.clients.get(&owner)
+                    && client.resume_interrupt
+                    && (!cancelled || call.awaiting_speech)
+                    && let Some(epoch) = call.reply_epoch.checked_add(1)
+                {
+                    // Same ordered stream as PCM. Retire the old fence so
+                    // already-queued audio cannot cross the boundary.
+                    if let Some(old) = &call.reply_cancelled {
+                        old.store(true, Ordering::Release);
+                    }
+                    if client
+                        .control(ControlMessage::ReplyContext {
+                            call_id: call.id,
+                            reply_epoch: epoch,
+                        })
+                        .is_err()
+                    {
+                        client.close.notify_one();
+                        return None;
+                    }
+                    if call.awaiting_speech {
+                        info!("Interrupted call accepted next speech");
+                    }
+                    call.reply_epoch = epoch;
+                    call.awaiting_speech = false;
+                    call.reply_cancelled = Some(Arc::new(AtomicBool::new(false)));
+                }
             }
             BackendEvent::InputHold(_) => unreachable!(),
             BackendEvent::Earcon(name) if !cancelled => {
@@ -839,11 +896,10 @@ impl SharedState {
                 }
                 return;
             }
-            let Some(call) = state
-                .call
-                .as_mut()
-                .filter(|c| c.owner == owner && !c.fenced())
-            else {
+            let Some(call) = state.call.as_mut().filter(|c| {
+                c.owner == owner
+                    && (!c.fenced() || (c.awaiting_speech && c.active.load(Ordering::Acquire)))
+            }) else {
                 return;
             };
             match call.phase {
@@ -994,6 +1050,7 @@ mod reply_tests {
             muted: Some(false),
             tx,
             reply_interrupt: true,
+            resume_interrupt: false,
             device_volume: true,
             enrollment: None,
             audio: AudioPolicy::default(),

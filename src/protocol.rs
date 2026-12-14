@@ -143,8 +143,8 @@ pub enum TriggerSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplyInterruptStatus {
-    /// Legacy result: the bridge fenced audio but kept the call open. No
-    /// longer emitted; kept so older peers still parse.
+    /// Output for this epoch was discarded. The microphone and call stay live.
+    /// This does not claim cancellation of provider-side work.
     LocalOnly,
     Superseded,
     Unsupported,

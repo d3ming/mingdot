@@ -1640,3 +1640,100 @@ async fn show_pcm_regression() {
     shutdown.send(()).unwrap();
     println!("SHOW_LOOP={}", serde_json::to_string(&results).unwrap());
 }
+
+/// A tap must not require another wake or even a second provider admission.
+#[tokio::test]
+async fn show_interrupt_mid_reply_accepts_next_turn_on_same_call() {
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let features = &[
+        "reply_interrupt_v2",
+        "reply_pause_2s_v1",
+        "show_audible_gate_v1",
+        "uplink_leveled_v1",
+    ];
+    let mut show =
+        connect_with_features(address, "mock-show", false, false, "local-test", features).await;
+    let mut other =
+        connect_with_features(address, "other", false, false, "local-test", features).await;
+    trigger(&mut show, TriggerAction::Start).await;
+    state(&mut show, SessionState::Connecting).await;
+    let context = |reply_epoch| ControlMessage::ReplyContext {
+        call_id: 0,
+        reply_epoch,
+    };
+    assert_eq!(read_control(&mut show).await, context(1));
+    state(&mut show, SessionState::Listening).await;
+    let tx = muse.events.lock().await.as_ref().unwrap().clone();
+    let speaking = BackendEvent::State {
+        state: SessionState::Speaking,
+        reason: None,
+    };
+    let tap = |reply_epoch| ControlMessage::ReplyInterrupt {
+        request_id: 7,
+        call_id: 0,
+        reply_epoch,
+    };
+    let result = |reply_epoch, status| ControlMessage::ReplyInterruptResult {
+        request_id: 7,
+        call_id: 0,
+        reply_epoch,
+        status,
+    };
+    tx.send(BackendEvent::SpeechStarted).await.unwrap();
+    assert_eq!(read_control(&mut show).await, context(2));
+    tx.send(speaking.clone()).await.unwrap();
+    state(&mut show, SessionState::Speaking).await;
+    send(&mut other, tap(2)).await;
+    assert_eq!(
+        read_control(&mut other).await,
+        result(2, ReplyInterruptStatus::Superseded)
+    );
+    tx.send(BackendEvent::DownlinkPcm(vec![41; FRAME_BYTES]))
+        .await
+        .unwrap();
+    expect_audio(&mut show, AudioFrameKind::Downlink, &[41; FRAME_BYTES]).await;
+    // Interrupt twice on the same live call. Even a late state and a loud
+    // stale frame cannot reopen playback. The next utterance reaches Muse.
+    for epoch in 2..=3 {
+        send(&mut show, tap(epoch)).await;
+        assert_eq!(
+            read_control(&mut show).await,
+            result(epoch, ReplyInterruptStatus::LocalOnly)
+        );
+        state(&mut show, SessionState::Listening).await;
+        tx.send(speaking.clone()).await.unwrap();
+        tx.send(BackendEvent::DownlinkPcm(vec![55; FRAME_BYTES]))
+            .await
+            .unwrap();
+        frame(&mut show, &[63; FRAME_BYTES]).await;
+        ping(&mut show, epoch as f64).await;
+        assert_eq!(
+            *muse.replay.lock().await,
+            vec![vec![63; FRAME_BYTES]; epoch as usize - 1]
+        );
+        tx.send(BackendEvent::SpeechStarted).await.unwrap();
+        assert_eq!(read_control(&mut show).await, context(epoch + 1));
+        send(&mut show, tap(epoch)).await;
+        assert_eq!(
+            read_control(&mut show).await,
+            result(epoch, ReplyInterruptStatus::Superseded)
+        );
+        tx.send(speaking.clone()).await.unwrap();
+        state(&mut show, SessionState::Speaking).await;
+        tx.send(BackendEvent::DownlinkPcm(vec![66; FRAME_BYTES]))
+            .await
+            .unwrap();
+        expect_audio(&mut show, AudioFrameKind::Downlink, &[66; FRAME_BYTES]).await;
+        assert_eq!(muse.starts.load(Ordering::Relaxed), 1);
+        assert_eq!(muse.stops.load(Ordering::Relaxed), 0);
+    }
+    trigger(&mut show, TriggerAction::Stop).await;
+    state(&mut show, SessionState::Idle).await;
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
+    shutdown.send(()).unwrap();
+}
