@@ -1192,6 +1192,7 @@ struct ActiveCall {
     task: JoinHandle<()>,
 }
 
+mod reply_pause;
 mod warm;
 use warm::{CallEndedGuard, WarmHandle, WarmTuning};
 
@@ -1843,9 +1844,16 @@ impl VoiceBackend for MuseGadgetBackend {
     }
 
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move { self.start_scoped_call(false).await.map(|_| ()) })
+    }
+
+    fn start_scoped_call(
+        &self,
+        reply_pause: bool,
+    ) -> BoxFuture<'_, Result<Option<String>, BackendError>> {
         Box::pin(async move {
             if self.call_active_flag.load(Ordering::Acquire) {
-                return Ok(());
+                return Err(BackendError::Unavailable("Muse call already active".into()));
             }
             let previous = self.inner.lock().await.active.take();
             if let Some(previous) = previous {
@@ -1867,11 +1875,20 @@ impl VoiceBackend for MuseGadgetBackend {
                 thread_id: admitted_thread_id,
                 generation,
             } = call;
+            // A pinned thread requires the server to echo this exact call ID
+            // and a nonempty session ID in admitted_voice_thread.
+            let verified_id = (!requested_thread.is_empty()).then(|| call_id.clone());
             let core = self.core.clone();
             info!(
-                %call_id, backend_start_ms = ms(call_start), path = timing.path, cached_discovery = timing.cached_discovery,
-                discovery_ms = timing.discovery_ms, handshake_ms = timing.handshake_ms,
-                probe_ms = timing.probe_ms, admission_ms = timing.admission_ms, warm_age_ms = timing.warm_age_ms,
+                reply_pause,
+                backend_start_ms = ms(call_start),
+                path = timing.path,
+                cached_discovery = timing.cached_discovery,
+                discovery_ms = timing.discovery_ms,
+                handshake_ms = timing.handshake_ms,
+                probe_ms = timing.probe_ms,
+                admission_ms = timing.admission_ms,
+                warm_age_ms = timing.warm_age_ms,
                 verified_requested_thread = !requested_thread.is_empty(),
                 "Muse Gadget realtime voice call is live"
             );
@@ -1907,6 +1924,7 @@ impl VoiceBackend for MuseGadgetBackend {
                 let mut downlink_queue =
                     std::collections::VecDeque::<(Vec<u8>, bool)>::with_capacity(256);
                 let mut queued_speech = 0;
+                let mut pause = reply_pause.then(|| reply_pause::ReplyPause::new(Instant::now()));
                 let mut silence =
                     SpeechSilence::new(silence_timeout, rms_thresh, tokio::time::Instant::now());
                 const MAX_DOWNLINK_QUEUE_FRAMES: usize = 250; // 5 seconds @ 20ms
@@ -1953,6 +1971,11 @@ impl VoiceBackend for MuseGadgetBackend {
                         }
                         _ = playout_ticker.tick() => {
                             let now = Instant::now();
+                            if let Some(p) = pause.as_mut()
+                                && !p.ready(now) && queued_speech > 0 {
+                                p.waits += 1;
+                                continue;
+                            }
                             if let Some((frame, speech)) = downlink_queue.pop_front() {
                                 if speech {
                                     queued_speech -= 1;
@@ -2002,6 +2025,27 @@ impl VoiceBackend for MuseGadgetBackend {
                                 Some(pcm16) => {
                                     if muted_flag.load(Ordering::Acquire) {
                                         continue;
+                                    }
+                                    if let Some(p) = pause.as_mut()
+                                        && p.observe(&pcm16, Instant::now())
+                                        && (speaking || queued_speech > 0) {
+                                        // The user resumed mid-answer. Drop stale buffered
+                                        // output and drain its tail until a provider speech
+                                        // start or a quiet gap. The mic stays live.
+                                        cleared_reply_frames += downlink_queue.len();
+                                        downlink_queue.clear();
+                                        downlink_24k_buf.clear();
+                                        queued_speech = 0;
+                                        p.discard_reply(Instant::now());
+                                        if speaking {
+                                            speaking = false;
+                                            if let Some(tx) = &events_tx {
+                                                let _ = tx.send(BackendEvent::State {
+                                                    state: SessionState::Listening,
+                                                    reason: Some("user_resumed".into()),
+                                                }).await;
+                                            }
+                                        }
                                     }
                                     if input_held {
                                         hold_drops += 1;
@@ -2100,6 +2144,9 @@ impl VoiceBackend for MuseGadgetBackend {
                                                     }
                                                 } else if kind == "input_audio_buffer.speech_started" {
                                                     speech_starts += 1;
+                                                    if let Some(p) = pause.as_mut() {
+                                                        p.speech_started(Instant::now());
+                                                    }
                                                     cleared_reply_frames += downlink_queue.len();
                                                     // Clear only the Muse backend's unsent reply audio.
                                                     downlink_queue.clear();
@@ -2135,12 +2182,32 @@ impl VoiceBackend for MuseGadgetBackend {
                                                         let chunk = downlink_24k_buf
                                                             .drain(..DOWNLINK_24K_CHUNK_BYTES)
                                                             .collect::<Vec<u8>>();
+                                                        let speech = silence.is_speech(&chunk);
+                                                        if let Some(p) = pause.as_mut() {
+                                                            let now = Instant::now();
+                                                            if p.stale(speech, now) {
+                                                                cleared_reply_frames += 1;
+                                                                continue;
+                                                            }
+                                                            // Skip only the silence ahead of a held answer.
+                                                            if !p.ready(now) && !speech && queued_speech == 0 {
+                                                                continue;
+                                                            }
+                                                            // Never start halfway through an answer if the
+                                                            // five-second queue filled during a long pause.
+                                                            if !p.ready(now) && downlink_queue.len() == MAX_DOWNLINK_QUEUE_FRAMES {
+                                                                p.discard_reply(now);
+                                                                cleared_reply_frames += downlink_queue.len() + 1;
+                                                                downlink_queue.clear();
+                                                                queued_speech = 0;
+                                                                continue;
+                                                            }
+                                                        }
                                                         if downlink_queue.len() == MAX_DOWNLINK_QUEUE_FRAMES
                                                             && let Some((_, dropped_speech)) = downlink_queue.pop_front()
                                                         {
                                                             queued_speech -= usize::from(dropped_speech);
                                                         }
-                                                        let speech = silence.is_speech(&chunk);
                                                         queued_speech += usize::from(speech);
                                                         downlink_queue.push_back((chunk, speech));
                                                     }
@@ -2197,6 +2264,7 @@ impl VoiceBackend for MuseGadgetBackend {
                     hold_drops,
                     speech_starts,
                     cleared_reply_frames,
+                    reply_wait_ticks = pause.as_ref().map_or(0, |p| p.waits),
                     "Muse voice frame totals"
                 );
                 // Automatic and manual hang-up must both reach Idle even if
@@ -2252,7 +2320,7 @@ impl VoiceBackend for MuseGadgetBackend {
                 stop_tx,
                 task,
             });
-            Ok(())
+            Ok(verified_id)
         })
     }
 

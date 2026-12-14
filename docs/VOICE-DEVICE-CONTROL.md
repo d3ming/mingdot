@@ -32,15 +32,34 @@ withholds scoped PCM and volume requests. Explicit Trigger Stop still ends
 the call. Natural backend termination also quiesces its producer and drains
 the backend event queue before another device can start.
 
-Muse's `input_audio_buffer.speech_started` clears only the pending Muse
-backend queue. `hatch.voice.switch_input_hold` can independently block
-forwarding. No supported remote reply-cancel or resume operation has been
-verified on this route. Use explicit Stop and a new call for continuation.
-The bridge adds no new Muse fields and keeps exact side-chat admission.
-Leave the existing device audio gate in place pending measured Show overlap,
-including echo-only rejection, true double-talk and local playback drain.
-Counters record transport frame totals, hold events and cancellations
-without recording media or transcripts.
+### Speech during playback
+
+A Show can opt into a delay before playback by declaring
+`reply_pause_2s_v1`, `uplink_leveled_v1` and `show_audible_gate_v1` in Hello.
+This is a playback preference with no control privileges. Other clients
+keep their existing timing.
+
+The Show keeps echo suppression on while playing an answer. Sustained
+post-cancellation sound must coincide with the canceller's fresh near-voice
+decision to drain the Show's own player and reopen the microphone. This
+keeps the call alive. The manual Interrupt button still ends the call.
+
+The Muse bridge waits for more than two seconds of both elapsed time and
+quiet microphone samples before releasing Speaking and reply audio. It
+estimates speech from the leveled signal relative to a moving room floor.
+A gap over 100 ms in delivery restarts the wait. An early reply fills the
+existing five-second queue. Overflow during the wait discards the answer.
+Resumed speech discards pending audio. Without a provider speech-start
+event, a 400 ms output gap is the local estimate of a reply boundary.
+Loud rooms can extend the wait and soft speech can escape detection.
+
+Muse continues to receive microphone audio and can start computing, take
+an action or end a call during the wait. This route has no verified setting
+for provider endpoint silence or remote reply cancellation.
+`input_audio_buffer.speech_started` clears pending audio and restarts
+the wait. `hatch.voice.switch_input_hold` can block microphone forwarding.
+`speaking_hold_ms` controls the Speaking indicator after output and
+`silence_timeout_sec` ends an idle call. Neither controls turn detection.
 
 ## This-device volume
 
@@ -48,9 +67,15 @@ The in-process `DeviceControl` adapter requires an admitted local call ID
 to bind its origin. It supports reads, an absolute 0–100 percentage, and
 one native step up/down. Connection, call and request IDs are checked before
 dispatch. The adapter allows one in-flight operation and rejects duplicate
-caller request IDs. It exposes no listener or Muse tool ingress. An external
-caller needs a separate authenticated call binding before it can use this
-adapter. An unenrolled or disconnected device has no verified origin.
+caller request IDs. For a pinned Muse thread, the bridge keeps the
+call ID only after the provider confirms the requested thread, exact call
+and a nonempty session. An authenticated in-process tool handler can use
+`DeviceControl::origin_for_muse_call` to look up the enrolled owner of that
+active call. An ID by itself grants no authority. Shared-bearer clients,
+ended calls and an unconfirmed or stale ID yield no origin.
+
+The bridge exposes no new listener or Muse tool ingress. A client still
+needs authenticated tool delivery with the provider's exact call ID.
 Named cross-device targeting is outside this contract.
 
 The enrolled Show opts in with both `reply_interrupt_v1` and

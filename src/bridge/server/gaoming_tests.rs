@@ -136,6 +136,18 @@ impl VoiceBackend for MockMuse {
             Ok(())
         })
     }
+    fn start_scoped_call(
+        &self,
+        _: bool,
+    ) -> crate::backends::BoxFuture<'_, Result<Option<String>, BackendError>> {
+        Box::pin(async move {
+            self.start_call().await?;
+            Ok(Some(format!(
+                "fixture-call-{}",
+                self.starts.load(Ordering::Relaxed)
+            )))
+        })
+    }
     fn stop_call(
         &self,
         reason: String,
@@ -1006,6 +1018,12 @@ async fn this_device_volume_uses_the_enrolled_show_and_correlates_native_reply()
     ));
     state(&mut foreign, SessionState::Listening).await;
     assert!(controls.origin(0).await.is_none());
+    assert!(
+        controls
+            .origin_for_muse_call("fixture-call-1")
+            .await
+            .is_none()
+    );
     trigger(&mut foreign, TriggerAction::Stop).await;
     state(&mut foreign, SessionState::Idle).await;
 
@@ -1038,6 +1056,22 @@ async fn this_device_volume_uses_the_enrolled_show_and_correlates_native_reply()
     })
     .await
     .unwrap();
+    assert!(controls.origin_for_muse_call("").await.is_none());
+    assert!(
+        controls
+            .origin_for_muse_call("fixture-call-1")
+            .await
+            .is_none()
+    );
+    let correlated = controls
+        .origin_for_muse_call("fixture-call-2")
+        .await
+        .unwrap();
+    assert_eq!(
+        origin.connection_generation(),
+        correlated.connection_generation()
+    );
+    assert_eq!(origin.turn_id(), correlated.turn_id());
     assert_eq!(origin.label(), "Fixture Show");
     assert!(origin.terse_responses());
     assert!(origin.volume_supported());
@@ -1048,7 +1082,7 @@ async fn this_device_volume_uses_the_enrolled_show_and_correlates_native_reply()
     };
 
     let control = controls.clone();
-    let bound = origin.clone();
+    let bound = correlated;
     let set = tokio::spawn(async move { control.volume(&bound, 41, Set, Some(50)).await });
     let ControlMessage::DeviceVolumeRequest {
         call_id,
@@ -1176,6 +1210,12 @@ async fn this_device_volume_uses_the_enrolled_show_and_correlates_native_reply()
 
     trigger(&mut show, TriggerAction::Stop).await;
     state(&mut show, SessionState::Idle).await;
+    assert!(
+        controls
+            .origin_for_muse_call("fixture-call-2")
+            .await
+            .is_none()
+    );
     assert_eq!(
         controls.volume(&origin, 44, Read, None).await.status,
         Status::Superseded

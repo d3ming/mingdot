@@ -160,11 +160,26 @@ impl DeviceControl {
     /// The caller must already have the locally admitted call ID, never infer it from recency.
     pub async fn origin(&self, call_id: u64) -> Option<VoiceOrigin> {
         let state = self.state.lock().await;
+        let call = state.call.as_ref().filter(|call| call.id == call_id)?;
+        Self::active_origin(&state, call)
+    }
+
+    /// Only for authenticated in-process tool dispatch. A remote call ID
+    /// is correlation, never authorization. Never fall back to the last call.
+    pub async fn origin_for_muse_call(&self, id: &str) -> Option<VoiceOrigin> {
+        let state = self.state.lock().await;
         let call = state.call.as_ref().filter(|call| {
-            call.id == call_id
-                && call.active.load(Ordering::Acquire)
-                && matches!(call.phase, CallPhase::Active { .. })
+            !id.trim().is_empty()
+                && call.kind == crate::config::BackendKind::MuseGadgetCall
+                && call.muse_call_id.as_deref() == Some(id)
         })?;
+        Self::active_origin(&state, call)
+    }
+
+    fn active_origin(state: &BridgeState, call: &Call) -> Option<VoiceOrigin> {
+        if !call.active.load(Ordering::Acquire) || !matches!(call.phase, CallPhase::Active { .. }) {
+            return None;
+        }
         let mut origin = call.origin.clone()?;
         let client = state.clients.get(&call.owner)?;
         origin.volume_supported = match origin.kind {

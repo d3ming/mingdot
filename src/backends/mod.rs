@@ -49,6 +49,14 @@ pub trait VoiceBackend: Send + Sync {
     /// the last event from a call that ends on its own.
     fn start(&self, events: mpsc::Sender<BackendEvent>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>>;
+    /// Optional Show playout delay and the confirmed provider call ID, if
+    /// available. Local control still requires a separately enrolled owner.
+    fn start_scoped_call(
+        &self,
+        _reply_pause: bool,
+    ) -> BoxFuture<'_, Result<Option<String>, BackendError>> {
+        Box::pin(async move { self.start_call().await.map(|()| None) })
+    }
     /// Quiesce the call's event producers before returning, including on error.
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>>;
     fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>>;

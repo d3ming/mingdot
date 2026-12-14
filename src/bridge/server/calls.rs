@@ -49,6 +49,8 @@ pub(super) struct AudioPolicy {
     pub(super) uplink_gain: Option<f32>,
     /// Drop downlink frames quieter than `LEGACY_SHOW_SILENT_DOWNLINK_RMS`.
     pub(super) drop_silent_downlink: bool,
+    // A playout preference only. It confers no identity or control rights.
+    pub(super) reply_pause: bool,
 }
 
 impl AudioPolicy {
@@ -60,6 +62,9 @@ impl AudioPolicy {
         Self {
             uplink_gain: (show && !declares(UPLINK_LEVELED_V1)).then_some(LEGACY_SHOW_UPLINK_GAIN),
             drop_silent_downlink: show && !declares(SHOW_AUDIBLE_GATE_V1),
+            reply_pause: declares("reply_pause_2s_v1")
+                && declares(UPLINK_LEVELED_V1)
+                && declares(SHOW_AUDIBLE_GATE_V1),
         }
     }
 }
@@ -131,6 +136,7 @@ struct Call {
     interrupted: bool,
     input_held: Option<bool>,
     origin: Option<VoiceOrigin>,
+    muse_call_id: Option<String>,
     active: Arc<AtomicBool>,
     last_volume_request: Option<u64>,
     fenced_downlink_frames: u64,
@@ -230,6 +236,7 @@ impl BridgeState {
                 .then(|| Arc::new(AtomicBool::new(false))),
             interrupted: false,
             input_held: None,
+            muse_call_id: None,
             origin: self.clients[&owner]
                 .enrollment
                 .as_ref()
@@ -540,7 +547,7 @@ impl SharedState {
         keyword: Option<&str>,
     ) {
         let _transition = self.call_mutex.lock().await;
-        let muted = {
+        let (muted, reply_pause) = {
             let mut state = self.state.lock().await;
             if !state.call.as_ref().is_some_and(|call| call.id == id) {
                 return;
@@ -549,12 +556,12 @@ impl SharedState {
                 state.call = None;
                 return;
             };
-            client.muted.unwrap_or(false)
+            (client.muted.unwrap_or(false), client.audio.reply_pause)
         };
         self.sync_mute(kind, muted).await;
         let backend = self.backend_for_kind(kind);
-        match backend.start_call().await {
-            Ok(()) => {
+        match backend.start_scoped_call(reply_pause).await {
+            Ok(muse_call_id) => {
                 // Hold the uplink lane from going live until the pre-roll is
                 // flushed, so live frames queue behind it in order.
                 let _lane = self.uplink_lane.lock().await;
@@ -570,6 +577,7 @@ impl SharedState {
                     if call.state != SessionState::Idle {
                         let now = Instant::now();
                         call.phase = CallPhase::Active { since: now };
+                        call.muse_call_id = muse_call_id;
                         call.last_activity = now;
                         if call.state == SessionState::Connecting {
                             call.state = SessionState::Listening;
@@ -631,7 +639,7 @@ impl SharedState {
     ) -> (&'static str, Option<Instant>) {
         let _transition = self.call_mutex.lock().await;
         let kind = self.resolve_backend(keyword);
-        let owner = {
+        let (owner, reply_pause) = {
             let mut state = self.state.lock().await;
             let Some(pending) = state.preflight.as_ref().filter(|p| p.is(turn)) else {
                 return ("cancelled", None);
@@ -644,17 +652,20 @@ impl SharedState {
             }
             let id = state.reserve_call(owner, kind, true);
             state.announce_reply_context(owner, id);
-            owner
+            (owner, state.clients[&owner].audio.reply_pause)
         };
         self.sync_mute(kind, false).await;
         let backend = self.backend_for_kind(kind);
-        if let Err(err) = backend.start_call().await {
-            warn!(%err, backend = backend.name(), "Failed to start Gaoming fallback");
-            self.fence_backend(kind).await;
-            self.preflight_output(turn, PreflightOutput::Idle).await;
-            self.state.lock().await.call = None;
-            return ("admission_failed", Some(Instant::now()));
-        }
+        let muse_call_id = match backend.start_scoped_call(reply_pause).await {
+            Ok(id) => id,
+            Err(err) => {
+                warn!(%err, backend = backend.name(), "Failed to start Gaoming fallback");
+                self.fence_backend(kind).await;
+                self.preflight_output(turn, PreflightOutput::Idle).await;
+                self.state.lock().await.call = None;
+                return ("admission_failed", Some(Instant::now()));
+            }
+        };
         // Ensure the initial backend state doesn't overtake the capture or
         // duplicate our Listening update when replay is handed off.
         self.fence_backend(kind).await;
@@ -674,6 +685,7 @@ impl SharedState {
                     let call = state.call.as_mut().unwrap();
                     let now = Instant::now();
                     call.phase = CallPhase::Active { since: now };
+                    call.muse_call_id = muse_call_id;
                     call.state = SessionState::Listening;
                     call.last_activity = now;
                     state.send_state(owner, SessionState::Listening, None);
@@ -918,6 +930,20 @@ mod audio_policy_tests {
 
     type Row<'a> = (Option<LocalDeviceKind>, &'a [&'a str], Option<f32>, bool);
 
+    #[test]
+    fn reply_pause_requires_opt_in_and_both_show_audio_features() {
+        let mut features = vec![
+            "reply_pause_2s_v1".to_string(),
+            "uplink_leveled_v1".to_string(),
+        ];
+        assert!(!AudioPolicy::for_client(None, &features).reply_pause);
+        features.push("show_audible_gate_v1".to_string());
+        assert!(AudioPolicy::for_client(None, &features).reply_pause);
+        assert!(AudioPolicy::for_client(Some(EchoShow), &features).reply_pause);
+        features.remove(0);
+        assert!(!AudioPolicy::for_client(Some(EchoShow), &features).reply_pause);
+    }
+
     /// Every row of the A5 contract: legacy x8 gain only for an enrolled Echo
     /// Show without uplink_leveled_v1, the silent-downlink drop only for one
     /// without show_audible_gate_v1, nothing for anyone else.
@@ -948,6 +974,7 @@ mod audio_policy_tests {
                 AudioPolicy {
                     uplink_gain: gain,
                     drop_silent_downlink: drop,
+                    reply_pause: false,
                 },
                 "{kind:?} {features:?}"
             );
