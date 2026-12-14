@@ -302,3 +302,65 @@ def replay(cfg, render, tmp, long_run):
         },
     }
     return gates, batch
+
+
+def speech_replay(cfg, render, tmp):
+    """Stress the post-AEC gate even when a disturbance has won the near-end check."""
+    import numpy as np
+
+    source = cfg["show"] / "echod/internal/feature/mingdot/speech.go"
+    code = source.read_text().replace("package mingdot", "package main", 1)
+    (tmp / "window.go").write_text(code)
+    (tmp / "driver.go").write_bytes((Path(__file__).parent / "showtest/speech.go").read_bytes())
+    subprocess.run(
+        ["go", "build", "-o", "speech", "window.go", "driver.go"],
+        cwd=tmp, check=True, capture_output=True, timeout=90,
+        env=dict(os.environ, GOPROXY="off", GOTOOLCHAIN="local"),
+    )
+    rng = np.random.default_rng(1249)
+    batch = bytearray()
+    cases = []
+
+    def append(label, samples, near=True):
+        samples = np.clip(samples, -32768, 32767).astype("<i2")
+        frames = samples[: len(samples) // 320 * 320].reshape(-1, 320)
+        powers = np.mean(frames.astype(float) ** 2, axis=1)
+        first = int(np.argmax(powers >= 100**2))
+        for i, frame in enumerate(frames):
+            batch.append(int(near) + 2 * int(i == 0))
+            batch.extend(frame.tobytes())
+        cases.append((label, len(frames), first))
+
+    for voice in VOICES:
+        for rate, text in ((150, "stop"), (185, "hold on a second"), (163, "instead name five colors"),
+                           (172, "pause, just say blue"), (196, "wait"), (154, "please stop counting")):
+            x = np.frombuffer(render(text, voice, rate), dtype="<i2").astype(float)
+            x *= 5000 / max(1, np.max(np.abs(x)))
+            append("speech", x)
+            append("noisy_speech", x * 0.5 + rng.normal(0, 80, len(x)))
+            append("echo", x, near=False)
+            append("transient", x[np.argmax(np.abs(x)) :][:640])
+    t = np.arange(16000) / 16000
+    for index in range(24):
+        x = rng.normal(0, 250 + 100 * index, len(t))
+        append("rustle", x)
+        append("impact", x * np.exp(-t * 40))
+        append("tone", 3300 * np.sin(2 * math.pi * (60 + index * 41) * t))
+        append("high_pitch", 2600 * np.sin(2 * math.pi * (430 + index * 8) * t)
+               + 750 * np.sin(4 * math.pi * (430 + index * 8) * t))
+    result = subprocess.run([tmp / "speech"], input=batch, capture_output=True,
+                            check=True, timeout=30).stdout
+    assert len(result) * 641 == len(batch)
+    hits, totals = Counter(), Counter()
+    delays = []
+    for label, size, first in cases:
+        clip, result = result[:size], result[size:]
+        totals[label] += 1
+        hit = clip.find(b"\x01")
+        hits[label] += int(hit >= 0)
+        if hit >= 0 and label in ("speech", "noisy_speech"):
+            delays.append((hit - first + 1) * 20)
+    ok = all(n * 100 >= 95 * totals[k] if k in ("speech", "noisy_speech") else n == 0
+             for k, n in hits.items())
+    return {"pass": ok, "hits": dict(hits), "trials": dict(totals),
+            "decision_p95_ms": percentile(delays) if delays else None}

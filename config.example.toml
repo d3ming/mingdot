@@ -141,7 +141,9 @@ sherpa_lib_path = ""
 # See docs/GAOMING.md for private runtime provisioning and activation.
 enabled = false
 
-# Optional Show desk data. Set APCA_API_KEY_ID and APCA_API_SECRET_KEY
+# Optional Show desk data. The "alpha" feed uses the trusted local
+# ~/projects/alpha checkout and its own FMP quote reader and XNYS calendar.
+# For Alpaca feeds set APCA_API_KEY_ID and APCA_API_SECRET_KEY
 # on the bridge host only, via its environment or private dotenv file.
 [markets]
 enabled = false

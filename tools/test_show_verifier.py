@@ -53,6 +53,9 @@ fixture resumed_to_speaking_ms=2000"""
     def test_native_checks_need_measurement_and_actual_tests(self):
         sample = """
 --- PASS: TestNearVoiceDrainsJustTheReplyAndKeepsTheMic (0.01s)
+--- PASS: TestVoicedOnsetSurvivesBargeAndClearsAfterUse (0.01s)
+--- PASS: TestSpeechWindowRejectsNoiseAndStaleVotes (0.01s)
+--- PASS: TestOnsetBoundedAndPrivacyWins (0.01s)
 --- PASS: TestPostAECSilenceEchoAndDoubleTalkRemainEvidenceOnly (0.01s)
 --- PASS: TestCancellerNearOverEchoStreakAndHold (0.01s)
 SHOW MOCK PASS"""

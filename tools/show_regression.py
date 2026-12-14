@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from show_wake import percentile, replay
+from show_wake import percentile, replay, speech_replay
 
 REPO = Path(__file__).resolve().parents[1]
 # Engineering thresholds. Changing one invalidates previous hardware receipts.
@@ -80,6 +80,9 @@ def native_metrics(output):
             ok
             and {
                 "TestNearVoiceDrainsJustTheReplyAndKeepsTheMic",
+                "TestVoicedOnsetSurvivesBargeAndClearsAfterUse",
+                "TestSpeechWindowRejectsNoiseAndStaleVotes",
+                "TestOnsetBoundedAndPrivacyWins",
                 "TestPostAECSilenceEchoAndDoubleTalkRemainEvidenceOnly",
                 "TestCancellerNearOverEchoStreakAndHold",
             }.issubset(passed)
@@ -228,6 +231,11 @@ def silent(cfg, render, long_run):
         except Exception as exc:
             gates["wake"] = blocked("PCM/model/encoder unavailable (" + type(exc).__name__ + ")")
             gates["false_wake"] = blocked("no replay")
+        try:
+            result = speech_replay(cfg, render, tmp)
+            gates["speech_noise"] = gate(result.pop("pass"), **result)
+        except Exception as exc:
+            gates["speech_noise"] = blocked("overlap fixtures unavailable (" + type(exc).__name__ + ")")
         for name, fn in (
             ("bridge", lambda: bridge(tmp, batch or b"")),
             ("native", lambda: native(cfg, tmp)),

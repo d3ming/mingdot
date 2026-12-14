@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+mod alpha;
+
 type Slot = Mutex<Option<Arc<str>>>;
 #[derive(Clone, Default)]
 pub(super) struct Feed(Arc<Slot>);
@@ -41,7 +43,7 @@ impl Feed {
 }
 
 fn valid(cfg: &MarketsConfig) -> bool {
-    matches!(cfg.feed.as_str(), "iex" | "sip")
+    matches!(cfg.feed.as_str(), "iex" | "sip" | "alpha")
         && cfg.tickers.len() == 3
         && cfg.tickers.iter().enumerate().all(|(i, s)| {
             (1..=5).contains(&s.len())
@@ -65,6 +67,15 @@ pub(super) fn spawn(cfg: &MarketsConfig, dotenv: Option<&Path>) -> Option<Feed> 
     let started = std::thread::Builder::new()
         .name("desk-markets".into())
         .spawn(move || {
+            if cfg.feed == "alpha" {
+                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    runtime.block_on(alpha::run(cfg, slot));
+                }
+                return;
+            }
             let Some(client) = market_client(path.as_deref()) else {
                 tracing::warn!(
                     "Desk markets unavailable: check bridge quote credentials and HTTP client"
@@ -228,7 +239,7 @@ struct Snapshot {
     prev_daily_bar: Option<Bar>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Row {
     ticker: String,
     cents: i64,
