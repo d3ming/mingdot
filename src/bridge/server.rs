@@ -23,7 +23,7 @@ use crate::config::{AppConfig, BackendKind};
 use crate::protocol::{
     AudioFormat, AudioFrame, AudioFrameKind, ControlMessage, DEFAULT_SAMPLE_RATE,
     NATIVE_MUSE_SAMPLE_RATE, PROTOCOL_VERSION, ReplyInterruptStatus, SessionState, TriggerAction,
-    compute_pcm16_rms,
+    compute_pcm16_rms, feature,
 };
 
 use super::gaoming::{FRAME_BYTES, GaomingRuntime, REPLAY_MAX_BYTES, SPEECH_RMS, Services, Turn};
@@ -556,12 +556,12 @@ async fn handle_connection(
                             // never get a context for a destructive v1 request.
                             client.resume_interrupt = protocol_version == PROTOCOL_VERSION
                                 && audio.reply_pause
-                                && features.iter().any(|f| f == "reply_interrupt_v2");
+                                && features.iter().any(|f| f == feature::REPLY_INTERRUPT_V2);
                             client.reply_interrupt = client.resume_interrupt
                                 || (protocol_version == PROTOCOL_VERSION
-                                    && features.iter().any(|f| f == "reply_interrupt_v1"));
+                                    && features.iter().any(|f| f == feature::REPLY_INTERRUPT_V1));
                             client.device_volume = client.reply_interrupt
-                                && features.iter().any(|feature| feature == "device_volume_v1");
+                                && features.iter().any(|f| f == feature::DEVICE_VOLUME_V1);
                             shared.publish_standby(&state);
                             superseded
                         };
@@ -595,7 +595,7 @@ async fn handle_connection(
                                 .await;
                             display_enabled.store(
                                 protocol_version == PROTOCOL_VERSION
-                                    && features.iter().any(|f| f == "desk_markets_v1"),
+                                    && features.iter().any(|f| f == feature::DESK_MARKETS_V1),
                                 Ordering::Relaxed,
                             );
                         }

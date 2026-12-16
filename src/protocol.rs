@@ -13,6 +13,21 @@ pub const FRAME_TYPE_UPLINK_PCM: u8 = 0x01;
 pub const FRAME_TYPE_DOWNLINK_PCM: u8 = 0x02;
 pub const FRAME_TYPE_DOWNLINK_PCM_24K: u8 = 0x03;
 
+/// Feature names a satellite lists in `Hello.features`. Satellites in the field
+/// send these exact strings; never rename one.
+pub mod feature {
+    /// The satellite levels its own uplink, so the bridge adds no gain.
+    pub const UPLINK_LEVELED_V1: &str = "uplink_leveled_v1";
+    /// The satellite owns its audible/echo gate, so the bridge forwards every downlink frame.
+    pub const SHOW_AUDIBLE_GATE_V1: &str = "show_audible_gate_v1";
+    /// The satellite plays replies with the 2 s reply pause.
+    pub const REPLY_PAUSE_2S_V1: &str = "reply_pause_2s_v1";
+    pub const REPLY_INTERRUPT_V1: &str = "reply_interrupt_v1";
+    pub const REPLY_INTERRUPT_V2: &str = "reply_interrupt_v2";
+    pub const DEVICE_VOLUME_V1: &str = "device_volume_v1";
+    pub const DESK_MARKETS_V1: &str = "desk_markets_v1";
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtocolError {
     #[error("audio frame too short ({0} bytes; need at least {AUDIO_HEADER_BYTES})")]
@@ -348,6 +363,48 @@ mod tests {
                 source: TriggerSource::Button,
                 keyword: None,
             }
+        );
+    }
+
+    /// outside-value: the Hello a deployed Echo Show sends and the Welcome the
+    /// bridge answers with, written out by hand. Field satellites match on these
+    /// exact bytes, so a rename or reorder must fail here.
+    #[test]
+    fn hello_and_welcome_wire_format_is_pinned() {
+        let hello = r#"{"type":"hello","protocol_version":1,"device_id":"echo-show-test","muted":false,"accepts_downlink_24k":true,"features":["uplink_leveled_v1","show_audible_gate_v1","reply_pause_2s_v1","reply_interrupt_v1","reply_interrupt_v2","device_volume_v1","desk_markets_v1"],"audio_format":{"encoding":"pcm_s16le","sample_rate":16000,"channels":1,"frame_ms":20}}"#;
+        let ControlMessage::Hello { features, .. } = ControlMessage::from_json(hello).unwrap()
+        else {
+            panic!("not a hello");
+        };
+        let named = [
+            feature::UPLINK_LEVELED_V1,
+            feature::SHOW_AUDIBLE_GATE_V1,
+            feature::REPLY_PAUSE_2S_V1,
+            feature::REPLY_INTERRUPT_V1,
+            feature::REPLY_INTERRUPT_V2,
+            feature::DEVICE_VOLUME_V1,
+            feature::DESK_MARKETS_V1,
+        ];
+        assert_eq!(features, named);
+        let rebuilt = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            device_id: "echo-show-test".into(),
+            muted: false,
+            accepts_downlink_24k: true,
+            features: named.iter().map(|f| (*f).into()).collect(),
+            audio_format: AudioFormat::default(),
+        };
+        assert_eq!(rebuilt.to_json().unwrap(), hello);
+
+        let welcome = ControlMessage::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            backend: "muse-gadget-call".into(),
+            session_state: SessionState::Idle,
+            audio_format: AudioFormat::default(),
+        };
+        assert_eq!(
+            welcome.to_json().unwrap(),
+            r#"{"type":"welcome","protocol_version":1,"backend":"muse-gadget-call","session_state":"idle","audio_format":{"encoding":"pcm_s16le","sample_rate":16000,"channels":1,"frame_ms":20}}"#
         );
     }
 

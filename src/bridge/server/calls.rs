@@ -35,11 +35,6 @@ pub(super) const CONTROL_RESERVE: usize = 32;
 pub(super) const PREROLL_MAX_FRAMES: usize = 250;
 const _: () = assert!(PREROLL_MAX_FRAMES <= crate::backends::muse_gadget::MUSE_UPLINK_QUEUE_FRAMES);
 
-/// Hello feature: the satellite levels its own uplink, so the bridge adds no gain.
-pub(super) const UPLINK_LEVELED_V1: &str = "uplink_leveled_v1";
-/// Hello feature: the satellite owns its audible/echo gate, so the bridge
-/// forwards every downlink frame.
-pub(super) const SHOW_AUDIBLE_GATE_V1: &str = "show_audible_gate_v1";
 // +18 dB, matching TECHO5's +21 dB Assist leveling, for Show builds that do not level.
 const LEGACY_SHOW_UPLINK_GAIN: f32 = 8.0;
 const LEGACY_SHOW_SILENT_DOWNLINK_RMS: f64 = 15.0;
@@ -63,11 +58,12 @@ impl AudioPolicy {
         let show = kind == Some(LocalDeviceKind::EchoShow);
         let declares = |name: &str| features.iter().any(|feature| feature == name);
         Self {
-            uplink_gain: (show && !declares(UPLINK_LEVELED_V1)).then_some(LEGACY_SHOW_UPLINK_GAIN),
-            drop_silent_downlink: show && !declares(SHOW_AUDIBLE_GATE_V1),
-            reply_pause: declares("reply_pause_2s_v1")
-                && declares(UPLINK_LEVELED_V1)
-                && declares(SHOW_AUDIBLE_GATE_V1),
+            uplink_gain: (show && !declares(feature::UPLINK_LEVELED_V1))
+                .then_some(LEGACY_SHOW_UPLINK_GAIN),
+            drop_silent_downlink: show && !declares(feature::SHOW_AUDIBLE_GATE_V1),
+            reply_pause: declares(feature::REPLY_PAUSE_2S_V1)
+                && declares(feature::UPLINK_LEVELED_V1)
+                && declares(feature::SHOW_AUDIBLE_GATE_V1),
         }
     }
 }
