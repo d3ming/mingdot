@@ -167,8 +167,14 @@ that request automatically. When the call ends the bridge prepares another spare
 The last satellite disconnect closes it. Set `warm_transport = false` to connect
 only on demand.
 
-VM discovery is shared across calls for up to 30 minutes. Changes to pairing or
-VM selection, connection failures and rejected admissions invalidate cached results.
+VM discovery is shared across calls for up to 30 minutes. A spare is replaced
+every 10 minutes and is built only on a discovery at most 19 minutes old, so it
+never outlives the discovery it was built on. Changes to pairing or VM
+selection, connection failures and rejected admissions invalidate cached results.
+When a wake cannot use a spare, the bridge logs `Muse wake connecting cold` with
+the reason. The `call is live` line splits admission with `admission_http_ms`,
+the time until Muse accepts the voice stream. The rest of `admission_ms` is
+Muse preparing the session.
 A refresh rejected with HTTP 401 is remembered in memory so repeated wakes do
 not retry the same credentials. Re-pair the device to restore access. The bridge
 checks the local files again on the next wake.

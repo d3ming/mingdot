@@ -1,6 +1,15 @@
 use super::*;
 
 fn backend(store: &Path, api: &FixtureProvider, noise_url: String) -> MuseGadgetBackend {
+    tuned_backend(store, api, noise_url, WarmTuning::default())
+}
+
+fn tuned_backend(
+    store: &Path,
+    api: &FixtureProvider,
+    noise_url: String,
+    tuning: WarmTuning,
+) -> MuseGadgetBackend {
     let mut config = AppConfig::default();
     let cfg = &mut config.backends.muse_gadget_call;
     cfg.state_dir = store.to_str().unwrap().into();
@@ -19,7 +28,7 @@ fn backend(store: &Path, api: &FixtureProvider, noise_url: String) -> MuseGadget
             api_root: Some(api.origin.clone()),
             noise_url,
         },
-        WarmTuning::default(),
+        tuning,
     )
 }
 
@@ -652,4 +661,64 @@ async fn show_pause_tolerates_short_uplink_gaps_and_restarts_on_long_ones() {
         "long gap restarts quiet: {long}"
     );
     println!("fixture short_gap_speaking={short} long_gap_speaking={long}");
+}
+
+/// The 19:16 demo retake on a compressed clock: spares live 2 s and a VM
+/// discovery 3 s. The warmer used to rebuild a spare on a cached discovery,
+/// so a wake 3.5 s after that discovery found a fresh spare on an outdated
+/// discovery, dropped it and connected cold.
+#[tokio::test]
+async fn a_wake_after_a_spare_rebuild_stays_warm_when_discovery_would_age_out() {
+    let store = fixture_store();
+    let api = FixtureProvider::start(store.path().into(), RefreshReply::Rotated).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = tuned_backend(
+        store.path(),
+        &api,
+        format!("ws://{}/", listener.local_addr().unwrap()),
+        WarmTuning::scaled(Duration::from_secs(2), Duration::from_secs(3)),
+    );
+    let (tx, mut seen) = mpsc::unbounded_channel();
+    let server = tokio::spawn(responder(listener, tx, vec![200; 4]));
+    let (events, _rx) = mpsc::channel(8);
+    b.start(events).await.unwrap();
+    b.set_standby(true);
+    expect(&mut seen, Seen::Handshake).await;
+    let first = Instant::now();
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let mut before_wake = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        before_wake.push(event);
+    }
+    assert_eq!(
+        before_wake,
+        [Seen::Closed, Seen::Handshake],
+        "spare rebuilt at max age"
+    );
+    let gets = api.gets.load(Ordering::Relaxed);
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(3), b.start_call())
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = ms(started);
+    let mut wake = Vec::new();
+    while wake.last() != Some(&Seen::Start) {
+        wake.push(
+            tokio::time::timeout(Duration::from_secs(3), seen.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let discoveries_at_wake = api.gets.load(Ordering::Relaxed) - gets;
+    println!(
+        "loopback wake_after_ms={} events={wake:?} discovery_gets_at_wake={discoveries_at_wake} backend_start_ms={elapsed}",
+        first.elapsed().as_millis() - elapsed as u128
+    );
+    assert_eq!(wake, [Seen::Probe, Seen::Start], "warm path");
+    assert_eq!(discoveries_at_wake, 0);
+    b.stop_call("test".into()).await.unwrap();
+    b.shutdown().await;
+    server.abort();
 }

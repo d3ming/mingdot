@@ -20,6 +20,8 @@ pub(super) struct WarmTuning {
     probe_default: Duration,
     /// Readiness deadline after a spare passes its liveness probe.
     warm_ready: Duration,
+    /// A spare or cold call uses a VM discovery younger than this.
+    pub(super) discovery_max_age: Duration,
 }
 
 impl Default for WarmTuning {
@@ -30,6 +32,7 @@ impl Default for WarmTuning {
             max_age: Duration::from_secs(10 * 60),
             probe_default: Duration::from_millis(500),
             warm_ready: Duration::from_secs(6),
+            discovery_max_age: DISCOVERY_MAX_AGE,
         }
     }
 }
@@ -41,6 +44,24 @@ impl WarmTuning {
             (rtt * 4).clamp(Duration::from_millis(150), Duration::from_secs(1))
         })
     }
+
+    /// A spare must stay usable for its whole life, so it is built only on a
+    /// discovery that will still be current when the spare reaches `max_age`.
+    /// The margin (one minute by default) covers the handshake before `built_at`.
+    fn spare_discovery_age(&self) -> Duration {
+        self.discovery_max_age
+            .saturating_sub(self.max_age + self.max_age / 10)
+    }
+
+    /// Short lifetimes for loopback tests.
+    #[cfg(test)]
+    pub(super) fn scaled(max_age: Duration, discovery_max_age: Duration) -> Self {
+        Self {
+            max_age,
+            discovery_max_age,
+            ..Self::default()
+        }
+    }
 }
 
 impl MuseCore {
@@ -51,13 +72,24 @@ impl MuseCore {
     ) -> Result<(Admitted, ConnectTiming), BackendError> {
         let requested_at = tokio::time::Instant::now();
         let Some(mut spare) = guard.take().await else {
+            info!(reason = "no_spare", "Muse wake connecting cold");
             return self.connect_cold(requested_thread).await;
         };
         let started = Instant::now();
         let generation = spare.generation;
-        if !self.spare_is_current(generation).await?
-            || spare.built_at.elapsed() >= self.tuning.max_age
-        {
+        let stale = if !self.spare_is_current(generation).await? {
+            Some("discovery_outdated")
+        } else if spare.built_at.elapsed() >= self.tuning.max_age {
+            Some("spare_expired")
+        } else {
+            None
+        };
+        if let Some(reason) = stale {
+            info!(
+                reason,
+                age_ms = spare.built_at.elapsed().as_millis() as u64,
+                "Muse wake connecting cold"
+            );
             drop(spare);
             return self.connect_cold(requested_thread).await;
         }
@@ -118,7 +150,7 @@ impl MuseCore {
         let mut retried = false;
         loop {
             let started = Instant::now();
-            let (discovered, cached) = self.discover(DISCOVERY_MAX_AGE).await?;
+            let (discovered, cached) = self.discover(self.tuning.discovery_max_age).await?;
             let discovery_ms = ms(started);
             let handshake = Instant::now();
             let (ws, noise) = match self.connect(&discovered).await {
@@ -335,7 +367,7 @@ async fn run_warmer(
             // Let discovery finish even during shutdown: an in-flight token
             // rotation needs to persist the new pair before releasing its lock.
             let started = Instant::now();
-            let discovery = core.discover(DISCOVERY_MAX_AGE).await;
+            let discovery = core.discover(tuning.spare_discovery_age()).await;
             if !*standby.borrow() {
                 continue;
             }

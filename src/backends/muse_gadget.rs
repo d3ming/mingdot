@@ -1384,7 +1384,7 @@ impl MuseCore {
         Ok(cache.current.as_ref().is_some_and(|current| {
             current.generation == generation
                 && current.key == key
-                && current.fetched_at.elapsed() < DISCOVERY_MAX_AGE
+                && current.fetched_at.elapsed() < self.tuning.discovery_max_age
         }))
     }
 
@@ -1486,6 +1486,9 @@ struct Admitted {
     started_at: SystemTime,
     ndjson_buf: Vec<u8>,
     thread_id: Option<String>,
+    /// From the admission request to Muse's HTTP 200 on the voice stream.
+    /// The rest of the admission is Muse preparing the voice session.
+    http_ms: Option<u64>,
 }
 
 async fn establish_noise_session(
@@ -1665,6 +1668,8 @@ async fn admit_voice_call(
 ) -> Result<Admitted, BackendError> {
     let call_id = Uuid::new_v4().to_string();
     let started_at = SystemTime::now();
+    let requested = Instant::now();
+    let mut http_ms = None;
     let result = tokio::time::timeout(ready, async {
         let unavailable = |e: &dyn std::fmt::Display| BackendError::Unavailable(e.to_string());
         let path = format!("/voice/realtime?call_id={call_id}");
@@ -1730,6 +1735,7 @@ async fn admit_voice_call(
                     match frame.payload {
                         ServiceFramePayload::Response(resp) => {
                             http_status = Some(resp.status);
+                            http_ms = Some(ms(requested));
                             if resp.status != 200 {
                                 return Err(BackendError::Unavailable(format!(
                                     "Muse /voice/realtime rejected call with HTTP {}",
@@ -1815,6 +1821,7 @@ async fn admit_voice_call(
         ndjson_buf,
         thread_id,
         generation,
+        http_ms,
     })
 }
 
@@ -1874,6 +1881,7 @@ impl VoiceBackend for MuseGadgetBackend {
                 mut ndjson_buf,
                 thread_id: admitted_thread_id,
                 generation,
+                http_ms,
             } = call;
             // A pinned thread requires the server to echo this exact call ID
             // and a nonempty session ID in admitted_voice_thread.
@@ -1888,6 +1896,7 @@ impl VoiceBackend for MuseGadgetBackend {
                 handshake_ms = timing.handshake_ms,
                 probe_ms = timing.probe_ms,
                 admission_ms = timing.admission_ms,
+                admission_http_ms = http_ms,
                 warm_age_ms = timing.warm_age_ms,
                 verified_requested_thread = !requested_thread.is_empty(),
                 "Muse Gadget realtime voice call is live"
