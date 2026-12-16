@@ -1611,22 +1611,88 @@ const REMOTE_END_DRAIN_MARGIN: Duration = Duration::from_millis(250);
 /// Longest a remote hang-up may hold the call open for reply audio.
 const REMOTE_END_DRAIN_CEILING: Duration = Duration::from_secs(6);
 
-/// Pace out reply audio still queued when Muse ends the call. No uplink is
-/// read, so nothing new reaches Muse. Returns the reason if a local stop
-/// arrives first, which cuts the drain short.
+/// Pace out reply audio still queued when Muse ends the call. Uplink is read
+/// only to keep a Show's reply pause judging quiet; nothing new reaches Muse.
+/// Returns the reason if a local stop arrives first, which cuts the drain short.
+#[allow(clippy::too_many_arguments)]
 async fn drain_reply(
     queue: &mut std::collections::VecDeque<(Vec<u8>, bool)>,
     events_tx: Option<&mpsc::Sender<BackendEvent>>,
     stop_rx: &mut oneshot::Receiver<String>,
     speaking: &mut bool,
+    mut pause: Option<&mut reply_pause::ReplyPause>,
+    queue_full: bool,
+    uplink_rx: &mut mpsc::Receiver<Vec<u8>>,
+    muted: &AtomicBool,
 ) -> Option<String> {
-    let budget = (Duration::from_millis(20) * queue.len() as u32 + REMOTE_END_DRAIN_MARGIN)
+    // A held answer may wait up to the hold cap before it plays.
+    let hold = if pause.is_some() {
+        reply_pause::HOLD_CAP
+    } else {
+        Duration::ZERO
+    };
+    let budget = (Duration::from_millis(20) * queue.len() as u32 + REMOTE_END_DRAIN_MARGIN + hold)
         .min(REMOTE_END_DRAIN_CEILING);
     let mut ticker = tokio::time::interval(Duration::from_millis(20));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let play = async {
         while !queue.is_empty() {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                Some(pcm16) = uplink_rx.recv(), if pause.is_some() => {
+                    let Some(p) = pause.as_mut() else { continue };
+                    let now = Instant::now();
+                    if !muted.load(Ordering::Acquire) && p.observe(&pcm16, now) {
+                        // Same as a live call: loud uplink mid-answer holds it.
+                        if p.user_resumed(now) {
+                            info!(
+                                reason = reply_pause::HoldReason::UserResumed.as_str(),
+                                queued_frames = queue.len(),
+                                "Reply held"
+                            );
+                        }
+                        if *speaking {
+                            *speaking = false;
+                            if let Some(tx) = events_tx {
+                                let _ = tx
+                                    .send(BackendEvent::State {
+                                        state: SessionState::Listening,
+                                        reason: Some("user_resumed".into()),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            if let Some(p) = pause.as_mut()
+                && queue.iter().any(|(_, speech)| *speech)
+            {
+                match p.gate(Instant::now(), queue_full) {
+                    reply_pause::Gate::Play => {}
+                    reply_pause::Gate::Wait | reply_pause::Gate::HoldStarted => {
+                        p.waits += 1;
+                        continue;
+                    }
+                    reply_pause::Gate::Released {
+                        reason,
+                        held,
+                        after_resume,
+                    } => {
+                        info!(
+                            reason,
+                            held_ms = held.as_millis() as u64,
+                            queued_frames = queue.len(),
+                            after_resume,
+                            "Held reply released"
+                        );
+                        if after_resume && let Some(tx) = events_tx {
+                            let _ = tx.send(BackendEvent::ReplyResumed).await;
+                        }
+                    }
+                }
+            }
             let Some((frame, speech)) = queue.pop_front() else {
                 break;
             };
@@ -2011,6 +2077,7 @@ impl VoiceBackend for MuseGadgetBackend {
                 let mut speech_starts = 0_u64;
                 let mut cleared_reply_frames = 0_usize;
                 let mut end_reason = "remote_end".to_string();
+                let mut remote_closed = false;
 
                 let mut ping_ticker = tokio::time::interval(Duration::from_secs(20));
                 ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2355,6 +2422,8 @@ impl VoiceBackend for MuseGadgetBackend {
                                 }
                                 Some(Ok(Message::Close(_))) | None => {
                                 end_reason = "transport_closed".into();
+                                    // Muse hung up; its last reply may still be queued.
+                                    remote_closed = true;
                                     break;
                                 }
                                 Some(Err(err)) => {
@@ -2370,13 +2439,18 @@ impl VoiceBackend for MuseGadgetBackend {
 
                 // Meta usually says goodbye just before it hangs up. Play out
                 // what is already queued; every other end is immediate.
-                if matches!(end_reason.as_str(), "remote_stop" | "remote_end")
+                let queue_full = downlink_queue.len() >= max_downlink_queue_frames;
+                if (remote_closed || matches!(end_reason.as_str(), "remote_stop" | "remote_end"))
                     && !downlink_queue.is_empty()
                     && let Some(stop) = drain_reply(
                         &mut downlink_queue,
                         events_tx.as_ref(),
                         &mut stop_rx,
                         &mut speaking,
+                        pause.as_mut(),
+                        queue_full,
+                        &mut uplink_rx,
+                        &muted_flag,
                     )
                     .await
                 {
