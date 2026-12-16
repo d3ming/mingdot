@@ -1749,6 +1749,94 @@ async fn show_interrupt_mid_reply_accepts_next_turn_on_same_call() {
     shutdown.send(()).unwrap();
 }
 
+/// A bridge-held answer resumes under a new reply number so a Show that
+/// fenced its own playback accepts the rest. A tap interrupt stays final.
+#[tokio::test]
+async fn show_held_reply_resumes_under_a_new_epoch_but_never_after_a_tap() {
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let features = &[
+        "reply_interrupt_v2",
+        "reply_pause_2s_v1",
+        "show_audible_gate_v1",
+        "uplink_leveled_v1",
+    ];
+    let mut show =
+        connect_with_features(address, "mock-show", false, false, "local-test", features).await;
+    trigger(&mut show, TriggerAction::Start).await;
+    state(&mut show, SessionState::Connecting).await;
+    let context = |reply_epoch| ControlMessage::ReplyContext {
+        call_id: 0,
+        reply_epoch,
+    };
+    assert_eq!(read_control(&mut show).await, context(1));
+    state(&mut show, SessionState::Listening).await;
+    let tx = muse.events.lock().await.as_ref().unwrap().clone();
+    let speaking = BackendEvent::State {
+        state: SessionState::Speaking,
+        reason: None,
+    };
+    tx.send(BackendEvent::SpeechStarted).await.unwrap();
+    assert_eq!(read_control(&mut show).await, context(2));
+    tx.send(speaking.clone()).await.unwrap();
+    state(&mut show, SessionState::Speaking).await;
+    tx.send(BackendEvent::DownlinkPcm(vec![41; FRAME_BYTES]))
+        .await
+        .unwrap();
+    expect_audio(&mut show, AudioFrameKind::Downlink, &[41; FRAME_BYTES]).await;
+
+    tx.send(BackendEvent::ReplyResumed).await.unwrap();
+    assert_eq!(read_control(&mut show).await, context(3));
+    tx.send(BackendEvent::DownlinkPcm(vec![42; FRAME_BYTES]))
+        .await
+        .unwrap();
+    expect_audio(&mut show, AudioFrameKind::Downlink, &[42; FRAME_BYTES]).await;
+
+    send(
+        &mut show,
+        ControlMessage::ReplyInterrupt {
+            request_id: 7,
+            call_id: 0,
+            reply_epoch: 3,
+        },
+    )
+    .await;
+    assert_eq!(
+        read_control(&mut show).await,
+        ControlMessage::ReplyInterruptResult {
+            request_id: 7,
+            call_id: 0,
+            reply_epoch: 3,
+            status: ReplyInterruptStatus::LocalOnly,
+        }
+    );
+    state(&mut show, SessionState::Listening).await;
+    // A late resume after the tap neither reopens playback nor moves the
+    // reply number. Events are one FIFO: had it leaked, epoch 4 and frame
+    // 55 would arrive ahead of the real next turn below.
+    tx.send(BackendEvent::ReplyResumed).await.unwrap();
+    tx.send(speaking.clone()).await.unwrap();
+    tx.send(BackendEvent::DownlinkPcm(vec![55; FRAME_BYTES]))
+        .await
+        .unwrap();
+    tx.send(BackendEvent::SpeechStarted).await.unwrap();
+    assert_eq!(read_control(&mut show).await, context(4));
+    tx.send(speaking.clone()).await.unwrap();
+    state(&mut show, SessionState::Speaking).await;
+    tx.send(BackendEvent::DownlinkPcm(vec![66; FRAME_BYTES]))
+        .await
+        .unwrap();
+    expect_audio(&mut show, AudioFrameKind::Downlink, &[66; FRAME_BYTES]).await;
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 1);
+    trigger(&mut show, TriggerAction::Stop).await;
+    state(&mut show, SessionState::Idle).await;
+    shutdown.send(()).unwrap();
+}
+
 #[tokio::test]
 async fn desk_frames_are_opt_in_latest_only_and_deferred_through_calls() {
     let feed = markets::Feed::default();

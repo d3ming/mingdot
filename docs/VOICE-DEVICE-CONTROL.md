@@ -48,20 +48,27 @@ post-cancellation sound must coincide with the canceller's fresh near-voice
 decision to drain the Show's own player and reopen the microphone. This
 keeps the call alive. A manual Interrupt also drains the active reply.
 
-The Muse bridge waits for more than two seconds of both elapsed time and
-quiet microphone samples before releasing Speaking and reply audio. It
-estimates speech from the leveled signal relative to a moving room floor.
-A gap over 100 ms in delivery restarts the wait. An early reply fills the
-existing five-second queue. Overflow during the wait discards the answer.
-Resumed speech discards pending audio. Without a provider speech-start
-event, a 400 ms output gap is the local estimate of a reply boundary.
-Loud rooms can extend the wait and soft speech can escape detection.
+The Muse bridge holds an answer until it has seen more than two seconds of
+both elapsed time and quiet microphone samples, then releases Speaking and
+reply audio. It estimates speech from the leveled signal relative to a
+moving room floor. Missing uplink audio of up to 300 ms neither restarts
+nor credits the wait. A longer gap restarts it. The hold is capped at
+3.5 seconds: after that the answer plays even if the room never went
+quiet. A held answer queues for up to 30 seconds and plays at once if that
+queue fills. If the microphone turns loud mid-answer, the bridge pauses
+playback and holds the rest under the same rule. Only a provider
+speech-start event discards a held answer. When a paused answer resumes,
+the bridge gives it a new reply number so that a Show that fenced its own
+playback accepts the rest. A manual Interrupt still ends the reply for
+good. The bridge logs each hold, release and discard at INFO with its
+reason and timings. Soft speech can escape detection. A loud room delays
+answers by up to the cap.
 
 Muse continues to receive microphone audio and can start computing, take
 an action or end a call during the wait. This route has no verified setting
 for provider endpoint silence or remote reply cancellation.
-`input_audio_buffer.speech_started` clears pending audio and restarts
-the wait. `hatch.voice.switch_input_hold` can block microphone forwarding.
+`input_audio_buffer.speech_started` discards pending and held audio and
+restarts the wait. `hatch.voice.switch_input_hold` can block microphone forwarding.
 `speaking_hold_ms` controls the Speaking indicator after output and
 `silence_timeout_sec` ends an idle call. Neither controls turn detection.
 

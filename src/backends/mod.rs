@@ -37,6 +37,10 @@ pub enum BackendEvent {
     InputHold(bool),
     /// A real provider input boundary, after its unsent old output is drained.
     SpeechStarted,
+    /// The bridge held the current answer after its uplink turned loud
+    /// mid-answer, Muse reported no new turn, and the answer now continues.
+    /// Not a provider boundary: the same answer resumes under a new reply number.
+    ReplyResumed,
     Error {
         code: String,
         message: String,

@@ -1927,7 +1927,10 @@ impl VoiceBackend for MuseGadgetBackend {
                 let mut pause = reply_pause.then(|| reply_pause::ReplyPause::new(Instant::now()));
                 let mut silence =
                     SpeechSilence::new(silence_timeout, rms_thresh, tokio::time::Instant::now());
-                const MAX_DOWNLINK_QUEUE_FRAMES: usize = 250; // 5 seconds @ 20ms
+                // 5 seconds @ 20 ms. A Show reply pause holds a whole answer that
+                // streams faster than real time (at most `reply_pause::HOLD_CAP`),
+                // so it gets 30 seconds rather than losing the answer's start.
+                let max_downlink_queue_frames: usize = if pause.is_some() { 1500 } else { 250 };
                 let mut speaking = false;
                 let mut last_loud: Option<Instant> = None;
                 let mut input_held = false;
@@ -1972,9 +1975,50 @@ impl VoiceBackend for MuseGadgetBackend {
                         _ = playout_ticker.tick() => {
                             let now = Instant::now();
                             if let Some(p) = pause.as_mut()
-                                && !p.ready(now) && queued_speech > 0 {
-                                p.waits += 1;
-                                continue;
+                                && queued_speech == 0
+                                && let Some((reason, held)) = p.expire_empty(now)
+                            {
+                                info!(
+                                    reason = reason.as_str(),
+                                    held_ms = held.as_millis() as u64,
+                                    "Reply hold ended with nothing queued"
+                                );
+                            }
+                            if let Some(p) = pause.as_mut()
+                                && queued_speech > 0
+                            {
+                                let full = downlink_queue.len() >= max_downlink_queue_frames;
+                                match p.gate(now, full) {
+                                    reply_pause::Gate::Play => {}
+                                    reply_pause::Gate::Wait => {
+                                        p.waits += 1;
+                                        continue;
+                                    }
+                                    reply_pause::Gate::HoldStarted => {
+                                        p.waits += 1;
+                                        info!(
+                                            reason = reply_pause::HoldReason::AwaitingQuiet.as_str(),
+                                            queued_frames = downlink_queue.len(),
+                                            "Reply held"
+                                        );
+                                        continue;
+                                    }
+                                    reply_pause::Gate::Released { reason, held, after_resume } => {
+                                        info!(
+                                            reason,
+                                            held_ms = held.as_millis() as u64,
+                                            queued_frames = downlink_queue.len(),
+                                            after_resume,
+                                            "Held reply released"
+                                        );
+                                        // The Show may have fenced its own playback when its
+                                        // uplink opened. A new reply number lets it accept the
+                                        // rest of this answer.
+                                        if after_resume && let Some(tx) = &events_tx {
+                                            let _ = tx.send(BackendEvent::ReplyResumed).await;
+                                        }
+                                    }
+                                }
                             }
                             if let Some((frame, speech)) = downlink_queue.pop_front() {
                                 if speech {
@@ -1996,6 +2040,9 @@ impl VoiceBackend for MuseGadgetBackend {
                                         .unwrap_or(true)
                                 {
                                     speaking = false;
+                                    if let Some(p) = pause.as_mut() {
+                                        p.reply_finished();
+                                    }
                                     if let Some(tx) = &events_tx {
                                         let _ = tx.send(BackendEvent::State {
                                             state: SessionState::Listening,
@@ -2012,6 +2059,9 @@ impl VoiceBackend for MuseGadgetBackend {
                                     .unwrap_or(true)
                             {
                                 speaking = false;
+                                if let Some(p) = pause.as_mut() {
+                                    p.reply_finished();
+                                }
                                 if let Some(tx) = &events_tx {
                                     let _ = tx.send(BackendEvent::State {
                                         state: SessionState::Listening,
@@ -2029,14 +2079,16 @@ impl VoiceBackend for MuseGadgetBackend {
                                     if let Some(p) = pause.as_mut()
                                         && p.observe(&pcm16, Instant::now())
                                         && (speaking || queued_speech > 0) {
-                                        // The user resumed mid-answer. Drop stale buffered
-                                        // output and drain its tail until a provider speech
-                                        // start or a quiet gap. The mic stays live.
-                                        cleared_reply_frames += downlink_queue.len();
-                                        downlink_queue.clear();
-                                        downlink_24k_buf.clear();
-                                        queued_speech = 0;
-                                        p.discard_reply(Instant::now());
+                                        // The uplink turned loud mid-answer with no interrupt.
+                                        // Hold what is queued: Muse's own speech start discards
+                                        // it, otherwise it plays on quiet or at the cap.
+                                        if p.user_resumed(Instant::now()) {
+                                            info!(
+                                                reason = reply_pause::HoldReason::UserResumed.as_str(),
+                                                queued_frames = downlink_queue.len(),
+                                                "Reply held"
+                                            );
+                                        }
                                         if speaking {
                                             speaking = false;
                                             if let Some(tx) = &events_tx {
@@ -2144,8 +2196,16 @@ impl VoiceBackend for MuseGadgetBackend {
                                                     }
                                                 } else if kind == "input_audio_buffer.speech_started" {
                                                     speech_starts += 1;
-                                                    if let Some(p) = pause.as_mut() {
-                                                        p.speech_started(Instant::now());
+                                                    let held = pause
+                                                        .as_mut()
+                                                        .and_then(|p| p.speech_started(Instant::now()));
+                                                    if held.is_some() || !downlink_queue.is_empty() {
+                                                        info!(
+                                                            reason = "provider_speech_start",
+                                                            held_ms = held.map(|d| d.as_millis() as u64),
+                                                            discarded_frames = downlink_queue.len(),
+                                                            "Reply discarded"
+                                                        );
                                                     }
                                                     cleared_reply_frames += downlink_queue.len();
                                                     // Clear only the Muse backend's unsent reply audio.
@@ -2186,27 +2246,16 @@ impl VoiceBackend for MuseGadgetBackend {
                                                             .drain(..DOWNLINK_24K_CHUNK_BYTES)
                                                             .collect::<Vec<u8>>();
                                                         let speech = silence.is_speech(&chunk);
-                                                        if let Some(p) = pause.as_mut() {
-                                                            let now = Instant::now();
-                                                            if p.stale(speech, now) {
-                                                                cleared_reply_frames += 1;
-                                                                continue;
-                                                            }
-                                                            // Skip only the silence ahead of a held answer.
-                                                            if !p.ready(now) && !speech && queued_speech == 0 {
-                                                                continue;
-                                                            }
-                                                            // Never start halfway through an answer if the
-                                                            // five-second queue filled during a long pause.
-                                                            if !p.ready(now) && downlink_queue.len() == MAX_DOWNLINK_QUEUE_FRAMES {
-                                                                p.discard_reply(now);
-                                                                cleared_reply_frames += downlink_queue.len() + 1;
-                                                                downlink_queue.clear();
-                                                                queued_speech = 0;
-                                                                continue;
-                                                            }
+                                                        // Skip only the silence ahead of a held answer.
+                                                        if let Some(p) = pause.as_ref()
+                                                            && !p.playing()
+                                                            && !p.ready(Instant::now())
+                                                            && !speech
+                                                            && queued_speech == 0
+                                                        {
+                                                            continue;
                                                         }
-                                                        if downlink_queue.len() == MAX_DOWNLINK_QUEUE_FRAMES
+                                                        if downlink_queue.len() >= max_downlink_queue_frames
                                                             && let Some((_, dropped_speech)) = downlink_queue.pop_front()
                                                         {
                                                             queued_speech -= usize::from(dropped_speech);

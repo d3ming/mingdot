@@ -435,29 +435,25 @@ impl BridgeState {
                 if let Some(client) = self.clients.get(&owner)
                     && client.resume_interrupt
                     && (!cancelled || call.awaiting_speech)
-                    && let Some(epoch) = call.reply_epoch.checked_add(1)
                 {
-                    // Same ordered stream as PCM. Retire the old fence so
-                    // already-queued audio cannot cross the boundary.
-                    if let Some(old) = &call.reply_cancelled {
-                        old.store(true, Ordering::Release);
-                    }
-                    if client
-                        .control(ControlMessage::ReplyContext {
-                            call_id: call.id,
-                            reply_epoch: epoch,
-                        })
-                        .is_err()
-                    {
-                        client.close.notify_one();
-                        return None;
-                    }
                     if call.awaiting_speech {
                         info!("Interrupted call accepted next speech");
                     }
-                    call.reply_epoch = epoch;
-                    call.awaiting_speech = false;
-                    call.reply_cancelled = Some(Arc::new(AtomicBool::new(false)));
+                    advance_reply_epoch(client, call);
+                }
+            }
+            // The Show may have fenced this answer locally when its uplink
+            // opened. A tap interrupt is never undone: its fence stays set.
+            BackendEvent::ReplyResumed => {
+                if let Some(client) = self.clients.get(&owner)
+                    && client.resume_interrupt
+                    && !cancelled
+                    && advance_reply_epoch(client, call)
+                {
+                    info!(
+                        reply_epoch = call.reply_epoch,
+                        "Held reply resumed under a new reply number"
+                    );
                 }
             }
             BackendEvent::InputHold(_) => unreachable!(),
@@ -471,6 +467,31 @@ impl BridgeState {
         }
         None
     }
+}
+
+/// Move the call to its next reply number on the same ordered stream as PCM.
+/// The old fence is retired so already-queued audio cannot cross the boundary.
+fn advance_reply_epoch(client: &Satellite, call: &mut Call) -> bool {
+    let Some(epoch) = call.reply_epoch.checked_add(1) else {
+        return false;
+    };
+    if let Some(old) = &call.reply_cancelled {
+        old.store(true, Ordering::Release);
+    }
+    if client
+        .control(ControlMessage::ReplyContext {
+            call_id: call.id,
+            reply_epoch: epoch,
+        })
+        .is_err()
+    {
+        client.close.notify_one();
+        return false;
+    }
+    call.reply_epoch = epoch;
+    call.awaiting_speech = false;
+    call.reply_cancelled = Some(Arc::new(AtomicBool::new(false)));
+    true
 }
 
 // Backends emit untagged events on a per-backend FIFO. Fence it after stop
