@@ -722,3 +722,128 @@ async fn a_wake_after_a_spare_rebuild_stays_warm_when_discovery_would_age_out() 
     b.shutdown().await;
     server.abort();
 }
+
+/// One plain (no reply pause) call with `frames` of queued reply audio.
+/// Returns the backend, its event stream and the server's script channel.
+async fn call_with_reply(
+    frames: usize,
+) -> (
+    MuseGadgetBackend,
+    mpsc::Receiver<BackendEvent>,
+    mpsc::UnboundedSender<Vec<u8>>,
+    tokio::task::JoinHandle<()>,
+    (tempfile::TempDir, FixtureProvider),
+) {
+    let store = fixture_store();
+    let api = FixtureProvider::start(store.path().into(), RefreshReply::Rotated).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = backend(
+        store.path(),
+        &api,
+        format!("ws://{}/", listener.local_addr().unwrap()),
+    );
+    let (script, script_rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(scripted(listener, script_rx));
+    let (events, rx) = mpsc::channel(4096);
+    b.start(events).await.unwrap();
+    b.start_call().await.unwrap();
+    script.send(muse_events(false, 4000, frames)).unwrap();
+    (b, rx, script, server, (store, api))
+}
+
+fn remote_stop_line() -> Vec<u8> {
+    b"{\"type\":\"conversation.item.added\",\"item\":{\"type\":\"session_control\",\"name\":\"stop\"}}\n"
+        .to_vec()
+}
+
+// failure-seen: the bridge log shows Meta's last reply cut off at remote
+// hang-ups (about 3 in 56 calls); before the fix the queue was dropped at once.
+#[tokio::test]
+async fn a_remote_stop_still_plays_the_reply_already_queued() {
+    let (b, mut rx, script, server, _keep) = call_with_reply(100).await;
+    script.send(remote_stop_line()).unwrap();
+    let mut heard = Vec::new();
+    let finished = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(event) = rx.recv().await {
+            let idle = matches!(
+                event,
+                BackendEvent::State {
+                    state: SessionState::Idle,
+                    ..
+                }
+            );
+            heard.push(event);
+            if idle {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(finished.is_ok(), "call never reached Idle");
+    let frames = heard
+        .iter()
+        .filter(|e| matches!(e, BackendEvent::DownlinkPcm24k(_)))
+        .count();
+    assert_eq!(
+        frames, 100,
+        "every queued reply frame reaches the satellite"
+    );
+    let states: Vec<_> = heard
+        .iter()
+        .filter_map(|e| match e {
+            BackendEvent::State { state, reason } => Some((*state, reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            (SessionState::Listening, None),
+            (SessionState::Speaking, None),
+            (SessionState::Listening, None),
+            (SessionState::Idle, Some("remote_stop".into())),
+        ]
+    );
+    assert!(matches!(
+        heard.iter().rposition(|e| matches!(e, BackendEvent::DownlinkPcm24k(_))),
+        Some(last) if last + 3 >= heard.len()
+    ));
+    b.stop_call("test".into()).await.unwrap();
+    drop(script);
+    server.await.unwrap();
+}
+
+// stated-rule (brief): a local stop during a reply drops the queue at once.
+#[tokio::test]
+async fn a_local_stop_during_a_reply_drops_the_queue_at_once() {
+    let (b, mut rx, script, server, _keep) = call_with_reply(100).await;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("reply never started")
+            .unwrap();
+        if matches!(event, BackendEvent::DownlinkPcm24k(_)) {
+            break;
+        }
+    }
+    b.stop_call("manual_stop".into()).await.unwrap();
+    let mut frames = 1;
+    let mut reason = None;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            BackendEvent::DownlinkPcm24k(_) => frames += 1,
+            BackendEvent::State {
+                state: SessionState::Idle,
+                reason: r,
+            } => reason = r,
+            _ => {}
+        }
+    }
+    assert!(
+        frames < 10,
+        "queue kept playing after a local stop: {frames}"
+    );
+    assert_eq!(reason.as_deref(), Some("manual_stop"));
+    drop(script);
+    server.await.unwrap();
+}

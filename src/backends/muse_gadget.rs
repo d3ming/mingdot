@@ -1606,6 +1606,65 @@ fn extract_audio_pcm24k(event: &serde_json::Value) -> Option<Vec<u8>> {
         .filter(|pcm| pcm.len().is_multiple_of(2))
 }
 
+/// Margin on top of the queued audio's own playing time when Muse hangs up.
+const REMOTE_END_DRAIN_MARGIN: Duration = Duration::from_millis(250);
+/// Longest a remote hang-up may hold the call open for reply audio.
+const REMOTE_END_DRAIN_CEILING: Duration = Duration::from_secs(6);
+
+/// Pace out reply audio still queued when Muse ends the call. No uplink is
+/// read, so nothing new reaches Muse. Returns the reason if a local stop
+/// arrives first, which cuts the drain short.
+async fn drain_reply(
+    queue: &mut std::collections::VecDeque<(Vec<u8>, bool)>,
+    events_tx: Option<&mpsc::Sender<BackendEvent>>,
+    stop_rx: &mut oneshot::Receiver<String>,
+    speaking: &mut bool,
+) -> Option<String> {
+    let budget = (Duration::from_millis(20) * queue.len() as u32 + REMOTE_END_DRAIN_MARGIN)
+        .min(REMOTE_END_DRAIN_CEILING);
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let play = async {
+        while !queue.is_empty() {
+            ticker.tick().await;
+            let Some((frame, speech)) = queue.pop_front() else {
+                break;
+            };
+            let Some(tx) = events_tx else { continue };
+            if speech && !*speaking {
+                *speaking = true;
+                let _ = tx
+                    .send(BackendEvent::State {
+                        state: SessionState::Speaking,
+                        reason: None,
+                    })
+                    .await;
+            }
+            let _ = tx.send(BackendEvent::DownlinkPcm24k(frame)).await;
+        }
+    };
+    let stopped = tokio::select! {
+        stop = &mut *stop_rx => Some(stop.unwrap_or_else(|_| "channel_closed".to_string())),
+        done = tokio::time::timeout(budget, play) => {
+            if done.is_err() {
+                warn!(budget_ms = budget.as_millis() as u64, "Reply drain hit its limit; dropping the rest");
+            }
+            None
+        }
+    };
+    queue.clear();
+    if *speaking {
+        *speaking = false;
+        if let Some(tx) = events_tx {
+            let _ = tx.try_send(BackendEvent::State {
+                state: SessionState::Listening,
+                reason: None,
+            });
+        }
+    }
+    stopped
+}
+
 fn is_remote_stop(event: &serde_json::Value) -> bool {
     if event.get("type").and_then(|v| v.as_str()) != Some("conversation.item.added") {
         return false;
@@ -2307,6 +2366,21 @@ impl VoiceBackend for MuseGadgetBackend {
                             }
                         }
                     }
+                }
+
+                // Meta usually says goodbye just before it hangs up. Play out
+                // what is already queued; every other end is immediate.
+                if matches!(end_reason.as_str(), "remote_stop" | "remote_end")
+                    && !downlink_queue.is_empty()
+                    && let Some(stop) = drain_reply(
+                        &mut downlink_queue,
+                        events_tx.as_ref(),
+                        &mut stop_rx,
+                        &mut speaking,
+                    )
+                    .await
+                {
+                    end_reason = stop;
                 }
 
                 if matches!(
