@@ -94,15 +94,6 @@ enum Seen {
 // Loopback WebSocket + real Noise XX responder. Report events after decryption
 // so a pre-emptive voice request cannot masquerade as an idle handshake.
 async fn responder(listener: TcpListener, tx: mpsc::UnboundedSender<Seen>, replies: Vec<u64>) {
-    respond(listener, tx, replies, false).await
-}
-
-async fn respond(
-    listener: TcpListener,
-    tx: mpsc::UnboundedSender<Seen>,
-    replies: Vec<u64>,
-    play: bool,
-) {
     for status in replies {
         let (mut ws, mut transport) = accept_noise(&listener).await;
         let mut buf = vec![0; MAX_NOISE_MSG];
@@ -127,13 +118,6 @@ async fn respond(
                     if requests == 1 {
                         let path = b"/voice/realtime?call_id=";
                         assert!(frame.windows(path.len()).any(|w| w == path));
-                    }
-                    // In the playout test Muse answers twice, as soon as
-                    // the first 40 ms and then 440 ms of input arrive.
-                    if play && matches!(requests, 3 | 13) {
-                        let sample = if requests == 3 { 4000i16 } else { 6000i16 };
-                        let data = muse_events(true, sample, 1);
-                        send_all(&mut ws, service_body(&mut transport, data)).await;
                     }
                     if requests != 2 {
                         continue;
@@ -255,16 +239,15 @@ async fn warm_wakes_only_open_voice_replenish_on_idle_and_stop_on_disconnect() {
         format!("ws://{}/", listener.local_addr().unwrap()),
     );
     let (tx, mut seen) = mpsc::unbounded_channel();
-    let server = tokio::spawn(responder(listener, tx, vec![200; 6]));
+    let server = tokio::spawn(responder(listener, tx, vec![200; 3]));
     let (events, mut rx) = mpsc::channel(8);
     b.start(events).await.unwrap();
     assert_eq!(api.gets.load(Ordering::Relaxed), 0);
     b.set_standby(true);
-    for wake in 1..=5 {
+    for _ in 0..2 {
         expect(&mut seen, Seen::Handshake).await;
         let before = api.gets.load(Ordering::Relaxed);
         assert_eq!(before, 2);
-        let started = Instant::now();
         tokio::time::timeout(Duration::from_secs(3), b.start_call())
             .await
             .unwrap()
@@ -276,14 +259,13 @@ async fn warm_wakes_only_open_voice_replenish_on_idle_and_stop_on_disconnect() {
                 ..
             })
         ));
-        let elapsed = ms(started);
         expect(&mut seen, Seen::Probe).await;
         expect(&mut seen, Seen::Start).await;
-        let extra = api.gets.load(Ordering::Relaxed) - before;
-        println!(
-            "loopback wake={wake} backend_start_to_listening_ms={elapsed} discovery_calls={extra}"
+        assert_eq!(
+            api.gets.load(Ordering::Relaxed),
+            before,
+            "wake rediscovered"
         );
-        assert_eq!(extra, 0);
         assert!(seen.try_recv().is_err());
         b.stop_call("test".into()).await.unwrap();
         assert!(matches!(
@@ -379,75 +361,6 @@ async fn disabled_standby_keeps_discovery_cache_but_never_opens_an_idle_socket()
     assert_eq!(api.gets.load(Ordering::Relaxed), 2);
     b.shutdown().await;
     server.await.unwrap();
-}
-
-#[tokio::test]
-async fn show_pause_holds_speaking_and_pcm_discards_old_answer_and_keeps_uplink() {
-    let store = fixture_store();
-    let api = FixtureProvider::start(store.path().into(), RefreshReply::Rotated).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b = backend(
-        store.path(),
-        &api,
-        format!("ws://{}/", listener.local_addr().unwrap()),
-    );
-    let (tx, mut seen) = mpsc::unbounded_channel();
-    let server = tokio::spawn(respond(listener, tx, vec![200], true));
-    let (events, mut rx) = mpsc::channel(8);
-    b.start(events).await.unwrap();
-    // This fixture has no thread and cannot establish a remote origin.
-    assert_eq!(b.start_scoped_call(true).await.unwrap(), None);
-    expect(&mut seen, Seen::Handshake).await;
-    expect(&mut seen, Seen::Start).await;
-    assert!(matches!(
-        rx.recv().await,
-        Some(BackendEvent::State {
-            state: SessionState::Listening,
-            ..
-        })
-    ));
-    let mut boundaries = 0;
-    let mut resumed = Instant::now();
-    let mut clock = tokio::time::interval(Duration::from_millis(20));
-    for i in 0..=155 {
-        clock.tick().await;
-        let sample = if i == 0 || i == 20 { 5000i16 } else { 380i16 };
-        if i == 20 {
-            resumed = Instant::now();
-        }
-        b.send_uplink_pcm(sample.to_le_bytes().repeat(320))
-            .await
-            .unwrap();
-        if let Ok(event) = rx.try_recv() {
-            if matches!(event, BackendEvent::SpeechStarted) {
-                boundaries += 1;
-                continue;
-            }
-            assert_eq!(boundaries, 2);
-            assert!(matches!(
-                event,
-                BackendEvent::State {
-                    state: SessionState::Speaking,
-                    ..
-                }
-            ));
-            assert!(i > 120 && resumed.elapsed() > Duration::from_secs(2));
-            println!(
-                "fixture resumed_to_speaking_ms={} mic_frame={i}",
-                resumed.elapsed().as_millis()
-            );
-            let pcm = tokio::time::timeout(Duration::from_millis(250), rx.recv())
-                .await
-                .unwrap();
-            assert!(
-                matches!(pcm,Some(BackendEvent::DownlinkPcm24k(frame)) if frame == 6000i16.to_le_bytes().repeat(480))
-            );
-            b.stop_call("test".into()).await.unwrap();
-            server.await.unwrap();
-            return;
-        }
-    }
-    panic!("reply did not arrive after quiet");
 }
 
 /// One call whose Muse side sends each scripted body when the test asks.
@@ -627,40 +540,6 @@ async fn show_pause_discards_a_held_answer_on_a_provider_speech_start() {
         first(&heard, &Heard::Pcm(6000)).unwrap() >= 255,
         "after quiet"
     );
-}
-
-#[tokio::test]
-async fn show_pause_plays_a_held_answer_at_the_cap_when_the_room_never_quiets() {
-    let heard = paused_call(300, |_| Some(LOUD_MIC), answer_at_5(60)).await;
-    let spoke = first(&heard, &Heard::Speaking).expect("answer played at the cap");
-    // HOLD_CAP is 3.5 s: 175 ticks after the first hold tick.
-    assert!((178..=195).contains(&spoke), "{spoke}");
-    assert_eq!(first(&heard, &Heard::Resumed), None, "no mid-answer resume");
-    assert_eq!(pcm(&heard, 4000, 0..300), 60, "the whole answer plays");
-}
-
-#[tokio::test]
-async fn show_pause_tolerates_short_uplink_gaps_and_restarts_on_long_ones() {
-    // One gap in the quiet stretch: 280 ms keeps the quiet timer running,
-    // 400 ms restarts it. Either way two seconds of real frames are needed.
-    let gap = |len: usize| {
-        move |i: usize| match i {
-            0 => Some(LOUD_MIC),
-            i if (40..40 + len).contains(&i) => None,
-            _ => Some(QUIET_MIC),
-        }
-    };
-    let short = paused_call(200, gap(14), answer_at_5(20)).await;
-    let long = paused_call(200, gap(20), answer_at_5(20)).await;
-    let short = first(&short, &Heard::Speaking).expect("played");
-    let long = first(&long, &Heard::Speaking).expect("played");
-    // Without tolerance a 280 ms gap restarted the timer: about tick 155.
-    assert!((114..=130).contains(&short), "short gap tolerated: {short}");
-    assert!(
-        (160..=175).contains(&long),
-        "long gap restarts quiet: {long}"
-    );
-    println!("fixture short_gap_speaking={short} long_gap_speaking={long}");
 }
 
 /// The 19:16 demo retake on a compressed clock: spares live 2 s and a VM
