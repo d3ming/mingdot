@@ -632,7 +632,7 @@ async fn handle_connection(
                         source,
                         keyword,
                     }) => {
-                        let source_label = format!("{source:?}").to_ascii_lowercase();
+                        let source_label = source.label().to_string();
                         shared
                             .handle_trigger(client_id, action, source_label, keyword)
                             .await;

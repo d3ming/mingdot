@@ -262,7 +262,7 @@ impl SatelliteDaemon {
                         stop_uplink_capture(&mut uplink_task);
                         let stop = ControlMessage::Trigger {
                             action: TriggerAction::Stop,
-                            source: TriggerSource::Button,
+                            source: TriggerSource::CallLimit,
                             keyword: None,
                         };
                         let _ = ws_sink.send(Message::Text(stop.to_json()?.into())).await;

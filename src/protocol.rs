@@ -138,6 +138,19 @@ pub enum TriggerAction {
 pub enum TriggerSource {
     Button,
     WakeWord,
+    /// The satellite's own call-length cap fired; no one pressed anything.
+    CallLimit,
+}
+
+impl TriggerSource {
+    /// Label used in bridge logs and stop reasons (`trigger_stop:<label>`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Button => "button",
+            Self::WakeWord => "wakeword",
+            Self::CallLimit => "call_limit",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +324,20 @@ mod tests {
         assert!(raw.contains("\"type\":\"trigger\""));
         assert!(raw.contains("\"keyword\":\"hey_muse\""));
         assert_eq!(ControlMessage::from_json(&raw).unwrap(), msg);
+
+        // The satellite's call-length cap has its own wire value and log label.
+        let cap = ControlMessage::Trigger {
+            action: TriggerAction::Stop,
+            source: TriggerSource::CallLimit,
+            keyword: None,
+        };
+        assert_eq!(
+            cap.to_json().unwrap(),
+            r#"{"type":"trigger","action":"stop","source":"call_limit"}"#
+        );
+        assert_eq!(TriggerSource::CallLimit.label(), "call_limit");
+        assert_eq!(TriggerSource::Button.label(), "button");
+        assert_eq!(TriggerSource::WakeWord.label(), "wakeword");
 
         // Legacy Trigger without keyword field still deserializes cleanly.
         let legacy = r#"{"type":"trigger","action":"toggle","source":"button"}"#;
