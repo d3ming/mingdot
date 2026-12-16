@@ -221,6 +221,9 @@ impl SatelliteDaemon {
         ws_sink.send(Message::Text(hello.to_json()?.into())).await?;
 
         let mut session_state = SessionState::Idle;
+        // Welcome resets the session, so a call started before it would lose
+        // its mic and then refuse the bridge's Listening as unsolicited.
+        let mut welcomed = false;
         let mut local_trigger_armed_until: Option<Instant> = None;
         let mut local_call_started_at: Option<Instant> = None;
         // Set while a wake-word call streams uplink before the bridge's first state.
@@ -320,6 +323,10 @@ impl SatelliteDaemon {
                         debug!(%keyword, "Ignoring wake word during active call");
                         continue;
                     }
+                    if !welcomed {
+                        info!(%keyword, "Ignoring wake word before the bridge's Welcome");
+                        continue;
+                    }
                     info!(%keyword, "Wake word detected; sending start trigger");
                     local_trigger_armed_until = Some(Instant::now() + LOCAL_TRIGGER_ARM_WINDOW);
                     let msg = ControlMessage::Trigger {
@@ -395,6 +402,7 @@ impl SatelliteDaemon {
                         Message::Text(text) => {
                             match ControlMessage::from_json(&text) {
                                 Ok(ControlMessage::Welcome { backend, session_state: st, .. }) => {
+                                    welcomed = true;
                                     wake_ack_deadline = None;
                                     info!(
                                         url = %sat.bridge_url,
@@ -782,6 +790,16 @@ mod tests {
                 .unwrap();
         }
 
+        async fn welcome(&mut self) {
+            self.send(ControlMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                backend: "test".into(),
+                session_state: SessionState::Idle,
+                audio_format: AudioFormat::default(),
+            })
+            .await;
+        }
+
         async fn state(&mut self, state: SessionState, reason: Option<&str>) {
             self.send(ControlMessage::State {
                 state,
@@ -833,6 +851,14 @@ mod tests {
         F: FnOnce(Bridge, Mic, mpsc::Sender<String>) -> Fut,
         Fut: Future<Output = Bridge>,
     {
+        run_satellite(muted, true, script).await;
+    }
+
+    async fn run_satellite<F, Fut>(muted: bool, welcome: bool, script: F)
+    where
+        F: FnOnce(Bridge, Mic, mpsc::Sender<String>) -> Fut,
+        Fut: Future<Output = Bridge>,
+    {
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = AppConfig::default();
@@ -872,16 +898,11 @@ mod tests {
                 bridge.recv_control().await,
                 ControlMessage::Hello { .. }
             ));
-            bridge
-                .send(ControlMessage::Welcome {
-                    protocol_version: PROTOCOL_VERSION,
-                    backend: "test".into(),
-                    session_state: SessionState::Idle,
-                    audio_format: AudioFormat::default(),
-                })
-                .await;
-            // Wake only once the satellite has taken in the Welcome.
-            bridge.uplink_until_pong().await;
+            if welcome {
+                bridge.welcome().await;
+                // Wake only once the satellite has taken in the Welcome.
+                bridge.uplink_until_pong().await;
+            }
             // Keep the bridge socket open until the satellite has seen shutdown.
             let bridge = script(bridge, mic, wake_tx).await;
             shutdown_tx.send(true).unwrap();
@@ -954,6 +975,49 @@ mod tests {
 
             wake.send("alexa".into()).await.unwrap();
             bridge.expect_wake_trigger().await;
+            bridge
+        })
+        .await;
+    }
+
+    /// failure-seen (audit S3): a wake between Hello and Welcome sent a Start,
+    /// then Welcome(Idle) closed the mic and the bridge's Listening was refused
+    /// as unsolicited, so the Dot sat in a call it could not hear or end by voice.
+    #[tokio::test]
+    async fn wake_before_welcome_never_leaves_the_dot_deaf() {
+        run_satellite(false, false, |mut bridge, _mic, wake| async move {
+            wake.send("alexa".into()).await.unwrap();
+            // The satellite has taken the wake before the Welcome is on the wire.
+            while wake.capacity() < wake.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+            bridge.welcome().await;
+            bridge.send(ControlMessage::Ping { ts: 1.0 }).await;
+            let mut triggered = false;
+            loop {
+                if let Message::Text(text) = bridge.recv().await {
+                    match ControlMessage::from_json(&text).unwrap() {
+                        ControlMessage::Pong { .. } => break,
+                        ControlMessage::Trigger {
+                            action: TriggerAction::Start,
+                            ..
+                        } => triggered = true,
+                        other => panic!("unexpected control message {other:?}"),
+                    }
+                }
+            }
+            // Like the real bridge, answer a Start read after Hello with
+            // Listening; a wake the Dot ignored is simply said again.
+            if !triggered {
+                wake.send("alexa".into()).await.unwrap();
+                bridge.expect_wake_trigger().await;
+            }
+            bridge.state(SessionState::Listening, None).await;
+            bridge.uplink_until_pong().await;
+            let frame = tokio::time::timeout(DEADLINE, bridge.uplink_frame())
+                .await
+                .expect("Dot in a call with its mic closed");
+            assert!(frame.pcm.iter().all(|&b| b == MIC_BYTE));
             bridge
         })
         .await;
