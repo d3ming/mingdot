@@ -323,7 +323,8 @@ async fn stale_probe_reconnects_before_post_and_admission_errors_never_replay() 
         }
     }
     expect(&mut seen, Seen::Handshake).await;
-    assert_eq!(api.gets.load(Ordering::Relaxed), 5);
+    // The 401 dropped the discovery; the 503 kept it (audit S6).
+    assert_eq!(api.gets.load(Ordering::Relaxed), 4);
     b.shutdown().await;
     expect(&mut seen, Seen::Closed).await;
     server.await.unwrap();
@@ -788,4 +789,45 @@ async fn a_local_stop_during_a_reply_drops_the_queue_at_once() {
     assert_eq!(reason.as_deref(), Some("manual_stop"));
     drop(script);
     server.await.unwrap();
+}
+
+/// Muse's ingress answering every WebSocket upgrade with one HTTP status.
+async fn refusing_ingress(listener: TcpListener, status: &'static str) {
+    while let Ok((socket, _)) = listener.accept().await {
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.is_ok_and(|n| n > 0) && line != "\r\n" {
+            line.clear();
+        }
+        let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = reader.into_inner().write_all(reply.as_bytes()).await;
+    }
+}
+
+// failure-seen (audit S6): 71 of 73 recent warm failures were a 502 from
+// Muse's ingress, and each dropped the VM discovery, so the next call paid a
+// cold discovery. Only a refusal naming the VM or its credentials drops it.
+#[tokio::test]
+async fn an_ingress_502_keeps_the_vm_discovery_and_a_404_drops_it() {
+    for (status, rediscoveries) in [("502 Bad Gateway", 0), ("404 Not Found", 1)] {
+        let store = fixture_store();
+        let api = FixtureProvider::start(store.path().into(), RefreshReply::Rotated).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = backend(
+            store.path(),
+            &api,
+            format!("ws://{}/", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(refusing_ingress(listener, status));
+        let mut gets = Vec::new();
+        for _ in 0..2 {
+            assert!(matches!(
+                b.start_call().await,
+                Err(BackendError::Unavailable(_))
+            ));
+            gets.push(api.gets.load(Ordering::Relaxed));
+        }
+        assert_eq!(gets[1] - gets[0], rediscoveries, "{status}");
+        server.abort();
+    }
 }

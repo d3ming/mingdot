@@ -816,6 +816,28 @@ fn discovery_error(status: u16) -> BackendError {
     }
 }
 
+/// A Muse connect or admission failure. `stale_vm` is set only when Muse
+/// refused the discovered VM or its credentials (HTTP 401, 403, 404), the
+/// one case rediscovery can fix; gateway (5xx) and transport failures keep
+/// the cached discovery.
+pub(super) struct MuseFailure {
+    pub(super) error: BackendError,
+    pub(super) stale_vm: bool,
+}
+
+impl From<BackendError> for MuseFailure {
+    fn from(error: BackendError) -> Self {
+        Self {
+            error,
+            stale_vm: false,
+        }
+    }
+}
+
+fn refuses_vm(status: u16) -> bool {
+    matches!(status, 401 | 403 | 404)
+}
+
 fn credential_store_error(operation: &'static str, err: &std::io::Error) -> BackendError {
     // The service log is private. Do not send filesystem details to the satellite.
     warn!(operation, kind = ?err.kind(), "Muse pairing store failure");
@@ -1394,7 +1416,7 @@ impl MuseCore {
     async fn connect(
         &self,
         discovered: &Discovered,
-    ) -> Result<(MuseWs, NoiseSession), BackendError> {
+    ) -> Result<(MuseWs, NoiseSession), MuseFailure> {
         let cfg = &self.config.backends.muse_gadget_call;
         let vm = select_vm(&discovered.vms, &cfg.vm_id, &discovered.key.preferred_vm_id)?;
         let app_id = if cfg.app_id.trim().is_empty() {
@@ -1419,7 +1441,16 @@ impl MuseCore {
         )
         .await
         .map_err(|_| BackendError::Unavailable("Muse handshake timed out".into()))?
-        .map_err(|e| BackendError::Unavailable(e.to_string()))
+        .map_err(|e| {
+            use tokio_tungstenite::tungstenite::Error;
+            MuseFailure {
+                stale_vm: matches!(
+                    e.downcast_ref::<Error>(),
+                    Some(Error::Http(response)) if refuses_vm(response.status().as_u16())
+                ),
+                error: BackendError::Unavailable(e.to_string()),
+            }
+        })
     }
 }
 
@@ -1792,11 +1823,12 @@ async fn admit_voice_call(
     requested_thread: &str,
     generation: u64,
     ready: Duration,
-) -> Result<Admitted, BackendError> {
+) -> Result<Admitted, MuseFailure> {
     let call_id = Uuid::new_v4().to_string();
     let started_at = SystemTime::now();
     let requested = Instant::now();
     let mut http_ms = None;
+    let mut http_status: Option<i32> = None;
     let result = tokio::time::timeout(ready, async {
         let unavailable = |e: &dyn std::fmt::Display| BackendError::Unavailable(e.to_string());
         let path = format!("/voice/realtime?call_id={call_id}");
@@ -1847,7 +1879,6 @@ async fn admit_voice_call(
 
         // Wait for HTTP 200 response + hatch.voice.session readiness.
         let mut ndjson_buf = Vec::<u8>::new();
-        let mut http_status: Option<i32> = None;
         loop {
             let next_msg = ws.next().await;
             match next_msg {
@@ -1938,7 +1969,10 @@ async fn admit_voice_call(
     .map_err(|_| {
         BackendError::Unavailable("timed out waiting for Muse /voice/realtime readiness".into())
     })?;
-    let (voice_stream_id, ndjson_buf, thread_id) = result?;
+    let (voice_stream_id, ndjson_buf, thread_id) = result.map_err(|error| MuseFailure {
+        error,
+        stale_vm: http_status.is_some_and(|status| u16::try_from(status).is_ok_and(refuses_vm)),
+    })?;
     Ok(Admitted {
         ws,
         noise,
