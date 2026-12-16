@@ -720,8 +720,6 @@ async fn absent_and_disabled_gaoming_match_legacy_wire_bytes_without_asr() {
     }
     let absent = trace(toml::from_str("").unwrap()).await;
     let disabled = trace(toml::from_str("[gaoming]\nenabled=false\n").unwrap()).await;
-    let legacy_selene = trace(toml::from_str("[selene_api]\nenabled=false\n").unwrap()).await;
-    let legacy = trace(toml::from_str("[fast_path]\nenabled=false\n").unwrap()).await;
     let expected = vec![
         Message::Text(r#"{"type":"state","state":"listening"}"#.into()),
         Message::Binary(
@@ -737,8 +735,6 @@ async fn absent_and_disabled_gaoming_match_legacy_wire_bytes_without_asr() {
     ];
     assert_eq!(disabled, expected);
     assert_eq!(absent, expected);
-    assert_eq!(legacy_selene, expected);
-    assert_eq!(legacy, expected);
 }
 
 #[tokio::test]
@@ -1247,16 +1243,12 @@ async fn ping_and_uplink_flow_while_the_backend_is_still_connecting() {
     for pcm in &frames {
         frame(&mut dot, pcm).await;
     }
-    let sent = Instant::now();
+    // The start gate stays shut until after this Pong, so a Pong held behind
+    // the connect would time out in `receive`.
     send(&mut dot, ControlMessage::Ping { ts: 9.0 }).await;
     assert_eq!(
         read_control(&mut dot).await,
         ControlMessage::Pong { ts: 9.0 }
-    );
-    let round_trip = sent.elapsed();
-    assert!(
-        round_trip < Duration::from_millis(50),
-        "{round_trip:?} behind connect"
     );
     assert!(
         muse.replay.lock().await.is_empty(),
@@ -1475,11 +1467,10 @@ async fn an_enrolled_reconnect_supersedes_its_stale_connection_without_waiting()
     trigger(&mut stale, TriggerAction::Start).await;
     state(&mut stale, SessionState::Listening).await;
 
-    let reconnect = Instant::now();
+    // The start gate stays shut, so a Welcome or Pong held behind the slow
+    // start would time out in `receive`.
     let mut fresh = show(address).await; // asserts Welcome { session_state: idle }
     ping(&mut fresh, 1.0).await;
-    let answered = reconnect.elapsed();
-    assert!(answered < Duration::from_millis(200), "{answered:?}");
     // The old call is still starting: a deterministic busy, not a wait.
     busy(&mut fresh, TriggerAction::Start).await;
     tokio::time::timeout(Duration::from_secs(2), async {

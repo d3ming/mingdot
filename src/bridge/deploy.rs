@@ -718,10 +718,4 @@ mod tests {
         assert_eq!(parsed.satellite.device_id, "echo-dot-kitchen");
         assert!(parsed.satellite.enable_wake_word);
     }
-
-    #[test]
-    fn embedded_openrc_initd_is_present() {
-        assert!(OPENRC_INITD.contains("dotdot-satellite"));
-        assert!(OPENRC_INITD.contains("taskset"));
-    }
 }

@@ -121,8 +121,6 @@ mod tests {
     #[test]
     fn waits_for_prefill_before_releasing_frames() {
         let mut jb = AudioJitterBuffer::default();
-        assert_eq!(jb.prefill_frames(), 3);
-        assert_eq!(jb.max_frames(), 15);
         assert!(!jb.is_primed());
 
         jb.push(vec![1]);

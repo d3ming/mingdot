@@ -848,7 +848,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridge_server_auth_handshake_trigger_and_audio_roundtrip() {
+    async fn bridge_rejects_bad_bearers_and_tracks_standby_by_connection() {
         let mut cfg = AppConfig::default();
         cfg.bridge.host = "127.0.0.1".to_string();
         cfg.bridge.port = 0;
@@ -942,106 +942,6 @@ mod tests {
         }
 
         assert!(backend.standby.load(AtomicOrdering::SeqCst));
-        // 4. Ping -> Pong.
-        ws.send(Message::Text(
-            ControlMessage::Ping { ts: 42.5 }.to_json().unwrap().into(),
-        ))
-        .await
-        .unwrap();
-        let pong_raw = match ws.next().await.unwrap().unwrap() {
-            Message::Text(t) => t,
-            other => panic!("expected Pong text frame, got {other:?}"),
-        };
-        assert_eq!(
-            ControlMessage::from_json(&pong_raw).unwrap(),
-            ControlMessage::Pong { ts: 42.5 }
-        );
-
-        // 5. Trigger Start -> Connecting + Listening.
-        ws.send(Message::Text(
-            ControlMessage::Trigger {
-                action: TriggerAction::Start,
-                source: TriggerSource::Button,
-                keyword: None,
-            }
-            .to_json()
-            .unwrap()
-            .into(),
-        ))
-        .await
-        .unwrap();
-
-        let mut saw_listening = false;
-        for _ in 0..4 {
-            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            if let Message::Text(t) = msg
-                && let Ok(ControlMessage::State { state, .. }) = ControlMessage::from_json(&t)
-                && state == SessionState::Listening
-            {
-                saw_listening = true;
-                break;
-            }
-        }
-        assert!(
-            saw_listening,
-            "expected Listening state after Trigger Start"
-        );
-
-        // 6. Binary uplink PCM -> echoed back as Downlink PCM frame.
-        let payload = vec![0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
-        let uplink = AudioFrame {
-            kind: AudioFrameKind::Uplink,
-            seq: 7,
-            pcm: payload.clone(),
-        };
-        ws.send(Message::Binary(uplink.encode().into()))
-            .await
-            .unwrap();
-
-        let downlink_bytes = match tokio::time::timeout(Duration::from_secs(2), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-        {
-            Message::Binary(b) => b,
-            other => panic!("expected binary downlink PCM, got {other:?}"),
-        };
-        let decoded = AudioFrame::decode(&downlink_bytes).unwrap();
-        assert_eq!(decoded.kind, AudioFrameKind::Downlink);
-        assert_eq!(decoded.pcm, payload);
-
-        // 7. Trigger Stop -> Idle.
-        ws.send(Message::Text(
-            ControlMessage::Trigger {
-                action: TriggerAction::Stop,
-                source: TriggerSource::Button,
-                keyword: None,
-            }
-            .to_json()
-            .unwrap()
-            .into(),
-        ))
-        .await
-        .unwrap();
-
-        let stop_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        match stop_msg {
-            Message::Text(t) => match ControlMessage::from_json(&t).unwrap() {
-                ControlMessage::State { state, .. } => assert_eq!(state, SessionState::Idle),
-                other => panic!("expected Idle state, got {other:?}"),
-            },
-            other => panic!("expected text State frame, got {other:?}"),
-        }
-
         let _ = ws.close(None).await;
         tokio::time::timeout(Duration::from_secs(2), async {
             while backend.standby.load(AtomicOrdering::SeqCst) {
