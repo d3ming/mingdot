@@ -904,6 +904,9 @@ impl SharedState {
 
     pub(super) async fn set_client_muted(self: &Arc<Self>, owner: u64, muted: bool) {
         let call_id = {
+            // Orders the mute against uplink like any frame: a pre-roll flush
+            // finishes before it, and no buffered frame is forwarded after it.
+            let _lane = self.uplink_lane.lock().await;
             let mut state = self.state.lock().await;
             if let Some(client) = state.clients.get_mut(&owner) {
                 client.muted = Some(muted);
