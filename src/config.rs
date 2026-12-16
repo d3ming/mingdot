@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+use crate::satellite::wakeword::WakePhrase;
+
 pub const DEFAULT_SAMPLE_RATE: u32 = 16_000;
 pub const DEFAULT_CHANNELS: u16 = 1;
 pub const DEFAULT_FRAME_MS: u32 = 20;
@@ -546,11 +548,46 @@ impl AppConfig {
                 "pipewire.channels must be 1 (mono)".into(),
             ));
         }
-        #[allow(clippy::manual_is_multiple_of)]
-        if self.pipewire.frame_ms == 0 || 1000 % self.pipewire.frame_ms != 0 {
-            return Err(ConfigError::Validation(
-                "pipewire.frame_ms must evenly divide 1000 (e.g. 20)".into(),
-            ));
+        // Wire frames are fixed at 640 bytes (20 ms of 16 kHz mono s16le); the
+        // satellite, bridge and Gaoming path all assume that size.
+        if self.pipewire.frame_ms != DEFAULT_FRAME_MS {
+            return Err(ConfigError::Validation(format!(
+                "pipewire.frame_ms must be {DEFAULT_FRAME_MS} (got {})",
+                self.pipewire.frame_ms
+            )));
+        }
+        if self.satellite.enable_wake_word {
+            let labels: Vec<String> = self
+                .satellite
+                .wake_word_phrase
+                .split([',', '\n'])
+                .map(str::trim)
+                .filter_map(WakePhrase::parse)
+                .map(|phrase| normalize_route_key(&phrase.label()))
+                .collect();
+            let mut route_keys: Vec<&String> = self.bridge.routes.keys().collect();
+            route_keys.sort();
+            for key in route_keys {
+                if !labels.contains(&normalize_route_key(key)) {
+                    return Err(ConfigError::Validation(format!(
+                        "bridge.routes key `{key}` matches no wake label in satellite.wake_word_phrase (labels: {})",
+                        labels.join(", ")
+                    )));
+                }
+            }
+        }
+        let silence = self.backends.muse_gadget_call.silence_timeout_sec;
+        if silence != 0
+            && silence >= self.bridge.idle_timeout_sec
+            && self
+                .bridge
+                .active_backends()
+                .contains(&BackendKind::MuseGadgetCall)
+        {
+            return Err(ConfigError::Validation(format!(
+                "backends.muse_gadget_call.silence_timeout_sec ({silence}) must be < bridge.idle_timeout_sec ({})",
+                self.bridge.idle_timeout_sec
+            )));
         }
         validate_url(
             &self.backends.chatgpt_dot_call.url,
@@ -741,6 +778,38 @@ mod tests {
         let bad_thresh = dir.path().join("bad_thresh.toml");
         std::fs::write(&bad_thresh, "[satellite]\nwake_word_threshold = 1.5\n").unwrap();
         assert!(AppConfig::load(&bad_thresh).is_err());
+    }
+
+    /// stated-rule (lead brief): bad frame size, route keys and timeout order fail at load.
+    #[test]
+    fn load_rejects_bad_frame_ms_route_keys_and_timeout_order() {
+        let dir = tempdir().unwrap();
+        let load = |body: &str| {
+            let path = dir.path().join("cfg.toml");
+            std::fs::write(&path, body).unwrap();
+            AppConfig::load(&path)
+        };
+        let wake = "[satellite]\nenable_wake_word = true\nwake_word_phrase = \"hey muse, Hey Jarvis @jarvis\"\n";
+
+        assert_eq!(
+            AppConfig::default().bridge.backend,
+            BackendKind::MuseGadgetCall
+        );
+        let frame = load("[pipewire]\nframe_ms = 10\n").unwrap_err().to_string();
+        assert!(frame.contains("pipewire.frame_ms"), "{frame}");
+        let routes = format!(
+            "{wake}[bridge.routes]\nhey_muse = \"muse-gadget-call\"\nhey_dto = \"muse-gadget-call\"\n"
+        );
+        let routes = load(&routes).unwrap_err().to_string();
+        assert!(routes.contains("`hey_dto`"), "{routes}");
+        let good = format!(
+            "{wake}[bridge.routes]\nHey-Muse = \"muse-gadget-call\"\njarvis = \"modular-pipeline\"\n"
+        );
+        load(&good).unwrap();
+        let timeouts = "[bridge]\nidle_timeout_sec = 20\n[backends.muse_gadget_call]\nsilence_timeout_sec = 20\n";
+        let timeouts = load(timeouts).unwrap_err().to_string();
+        assert!(timeouts.contains("silence_timeout_sec"), "{timeouts}");
+        load("[bridge]\nidle_timeout_sec = 20\n[backends.muse_gadget_call]\nsilence_timeout_sec = 0\n").unwrap();
     }
 
     #[test]
