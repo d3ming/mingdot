@@ -323,7 +323,8 @@ async fn stale_probe_reconnects_before_post_and_admission_errors_never_replay() 
         }
     }
     expect(&mut seen, Seen::Handshake).await;
-    assert_eq!(api.gets.load(Ordering::Relaxed), 5);
+    // The 401 dropped the discovery; the 503 kept it (audit S6).
+    assert_eq!(api.gets.load(Ordering::Relaxed), 4);
     b.shutdown().await;
     expect(&mut seen, Seen::Closed).await;
     server.await.unwrap();
@@ -363,7 +364,8 @@ async fn disabled_standby_keeps_discovery_cache_but_never_opens_an_idle_socket()
     server.await.unwrap();
 }
 
-/// One call whose Muse side sends each scripted body when the test asks.
+/// One call whose Muse side sends each scripted body when the test asks; an
+/// empty body closes Muse's socket instead.
 async fn scripted(listener: TcpListener, mut script: mpsc::UnboundedReceiver<Vec<u8>>) {
     let (mut ws, mut transport) = accept_noise(&listener).await;
     let mut buf = vec![0; MAX_NOISE_MSG];
@@ -384,7 +386,13 @@ async fn scripted(listener: TcpListener, mut script: mpsc::UnboundedReceiver<Vec
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 _ => {}
             },
-            Some(data) = script.recv() => send_all(&mut ws, service_body(&mut transport, data)).await,
+            Some(data) = script.recv() => {
+                if data.is_empty() {
+                    let _ = ws.close(None).await;
+                } else {
+                    send_all(&mut ws, service_body(&mut transport, data)).await;
+                }
+            }
         }
     }
 }
@@ -396,6 +404,7 @@ enum Heard {
     Pcm(i16),
     SpeechStarted,
     Resumed,
+    Idle(Option<String>),
 }
 
 const QUIET_MIC: i16 = 380;
@@ -449,6 +458,10 @@ async fn paused_call(
                 }
                 BackendEvent::SpeechStarted => Heard::SpeechStarted,
                 BackendEvent::ReplyResumed => Heard::Resumed,
+                BackendEvent::State {
+                    state: SessionState::Idle,
+                    reason,
+                } => Heard::Idle(reason),
                 other => panic!("unexpected {other:?}"),
             };
             heard.push((i, event));
@@ -635,12 +648,8 @@ fn remote_stop_line() -> Vec<u8> {
         .to_vec()
 }
 
-// failure-seen: the bridge log shows Meta's last reply cut off at remote
-// hang-ups (about 3 in 56 calls); before the fix the queue was dropped at once.
-#[tokio::test]
-async fn a_remote_stop_still_plays_the_reply_already_queued() {
-    let (b, mut rx, script, server, _keep) = call_with_reply(100).await;
-    script.send(remote_stop_line()).unwrap();
+/// Every backend event up to and including the call's Idle.
+async fn until_idle(rx: &mut mpsc::Receiver<BackendEvent>) -> Vec<BackendEvent> {
     let mut heard = Vec::new();
     let finished = tokio::time::timeout(Duration::from_secs(8), async {
         while let Some(event) = rx.recv().await {
@@ -659,6 +668,16 @@ async fn a_remote_stop_still_plays_the_reply_already_queued() {
     })
     .await;
     assert!(finished.is_ok(), "call never reached Idle");
+    heard
+}
+
+// failure-seen: the bridge log shows Meta's last reply cut off at remote
+// hang-ups (about 3 in 56 calls); before the fix the queue was dropped at once.
+#[tokio::test]
+async fn a_remote_stop_still_plays_the_reply_already_queued() {
+    let (b, mut rx, script, server, _keep) = call_with_reply(100).await;
+    script.send(remote_stop_line()).unwrap();
+    let heard = until_idle(&mut rx).await;
     let frames = heard
         .iter()
         .filter(|e| matches!(e, BackendEvent::DownlinkPcm24k(_)))
@@ -690,6 +709,51 @@ async fn a_remote_stop_still_plays_the_reply_already_queued() {
     b.stop_call("test".into()).await.unwrap();
     drop(script);
     server.await.unwrap();
+}
+
+// failure-seen (audit S5): Muse closing its socket after queuing the reply
+// ended the call like a transport failure and dropped the queue at once.
+#[tokio::test]
+async fn a_muse_socket_close_still_plays_the_reply_already_queued() {
+    let (b, mut rx, script, server, _keep) = call_with_reply(100).await;
+    script.send(Vec::new()).unwrap();
+    let heard = until_idle(&mut rx).await;
+    let frames = heard
+        .iter()
+        .filter(|e| matches!(e, BackendEvent::DownlinkPcm24k(_)))
+        .count();
+    assert_eq!(
+        frames, 100,
+        "every queued reply frame reaches the satellite"
+    );
+    b.stop_call("test".into()).await.unwrap();
+    drop(script);
+    server.await.unwrap();
+}
+
+// failure-seen (audit S5): a remote stop played a Show's held answer at once,
+// over the user, instead of after quiet as a live reply would.
+#[tokio::test]
+async fn a_remote_stop_keeps_the_show_reply_pause() {
+    let mic = |i: usize| Some(if i == 0 { LOUD_MIC } else { QUIET_MIC });
+    let muse = |i: usize| match i {
+        5 => Some(muse_events(false, 4000, 50)),
+        6 => Some(remote_stop_line()),
+        _ => None,
+    };
+    let heard = paused_call(300, mic, muse).await;
+    let spoke = first(&heard, &Heard::Speaking).expect("answer played");
+    // The same quiet window as show_pause_resumes_a_held_answer_when_muse_reports_no_new_turn.
+    assert!((100..=115).contains(&spoke), "{spoke}");
+    assert_eq!(pcm(&heard, 4000, 0..300), 50, "no answer audio is lost");
+    assert!(
+        heard.contains(&(
+            heard.last().unwrap().0,
+            Heard::Idle(Some("remote_stop".into()))
+        )),
+        "{:?}",
+        heard.last()
+    );
 }
 
 // stated-rule (brief): a local stop during a reply drops the queue at once.
@@ -725,4 +789,45 @@ async fn a_local_stop_during_a_reply_drops_the_queue_at_once() {
     assert_eq!(reason.as_deref(), Some("manual_stop"));
     drop(script);
     server.await.unwrap();
+}
+
+/// Muse's ingress answering every WebSocket upgrade with one HTTP status.
+async fn refusing_ingress(listener: TcpListener, status: &'static str) {
+    while let Ok((socket, _)) = listener.accept().await {
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.is_ok_and(|n| n > 0) && line != "\r\n" {
+            line.clear();
+        }
+        let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = reader.into_inner().write_all(reply.as_bytes()).await;
+    }
+}
+
+// failure-seen (audit S6): 71 of 73 recent warm failures were a 502 from
+// Muse's ingress, and each dropped the VM discovery, so the next call paid a
+// cold discovery. Only a refusal naming the VM or its credentials drops it.
+#[tokio::test]
+async fn an_ingress_502_keeps_the_vm_discovery_and_a_404_drops_it() {
+    for (status, rediscoveries) in [("502 Bad Gateway", 0), ("404 Not Found", 1)] {
+        let store = fixture_store();
+        let api = FixtureProvider::start(store.path().into(), RefreshReply::Rotated).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = backend(
+            store.path(),
+            &api,
+            format!("ws://{}/", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(refusing_ingress(listener, status));
+        let mut gets = Vec::new();
+        for _ in 0..2 {
+            assert!(matches!(
+                b.start_call().await,
+                Err(BackendError::Unavailable(_))
+            ));
+            gets.push(api.gets.load(Ordering::Relaxed));
+        }
+        assert_eq!(gets[1] - gets[0], rediscoveries, "{status}");
+        server.abort();
+    }
 }

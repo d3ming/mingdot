@@ -910,6 +910,44 @@ async fn reply_interrupt_while_connecting_closes_the_call_before_any_uplink() {
     shutdown.send(()).unwrap();
 }
 
+/// Audit S1/S2 (failure-seen in the audit probe): a Stop while Muse was still
+/// admitting waited out the whole connect, then flushed the pre-roll to Meta;
+/// a retried Start in that window was dropped without any answer.
+#[tokio::test]
+async fn stop_while_connecting_idles_at_once_and_hangs_up_the_admitted_call() {
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let (admit, admission) = oneshot::channel();
+    *muse.start_gate.lock().await = Some(admission);
+    let mut dot = client(address).await;
+    trigger(&mut dot, TriggerAction::Start).await;
+    state(&mut dot, SessionState::Listening).await;
+    frame(&mut dot, &[41; FRAME_BYTES]).await;
+    // The start gate stays shut: an Idle held behind the connect times out.
+    trigger(&mut dot, TriggerAction::Stop).await;
+    assert_eq!(
+        read_control(&mut dot).await,
+        ControlMessage::State {
+            state: SessionState::Idle,
+            reason: Some("trigger_stop:wakeword".into()),
+        }
+    );
+    frame(&mut dot, &[42; FRAME_BYTES]).await;
+    // The stopped call still holds the slot until Muse is hung up.
+    busy(&mut dot, TriggerAction::Start).await;
+    admit.send(()).unwrap();
+    // No second Idle and no echoed pre-roll before the next call starts.
+    start_when_free(&mut dot).await;
+    assert!(muse.replay.lock().await.is_empty());
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 2);
+    assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
+    shutdown.send(()).unwrap();
+}
+
 #[tokio::test]
 async fn natural_idle_fences_old_events_before_a_second_owner_can_start() {
     let (muse, address, shutdown) = launch_config(

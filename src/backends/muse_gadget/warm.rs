@@ -134,9 +134,11 @@ impl MuseCore {
                     warm_age_ms,
                 },
             )),
-            Err(err) => {
-                self.invalidate(generation).await;
-                Err(err)
+            Err(failure) => {
+                if failure.stale_vm {
+                    self.invalidate(generation).await;
+                }
+                Err(failure.error)
             }
         }
     }
@@ -155,14 +157,20 @@ impl MuseCore {
             let handshake = Instant::now();
             let (ws, noise) = match self.connect(&discovered).await {
                 Ok(pair) => pair,
-                Err(err) => {
-                    self.invalidate(discovered.generation).await;
+                Err(failure) => {
+                    if failure.stale_vm {
+                        self.invalidate(discovered.generation).await;
+                    }
                     if cached && !retried {
-                        warn!(%err, "Cached Muse VM did not connect; rediscovering once");
+                        warn!(
+                            err = %failure.error,
+                            rediscover = failure.stale_vm,
+                            "Cached Muse VM did not connect; retrying once"
+                        );
                         retried = true;
                         continue;
                     }
-                    return Err(err);
+                    return Err(failure.error);
                 }
             };
             let handshake_ms = ms(handshake);
@@ -179,8 +187,10 @@ impl MuseCore {
             let call = match call {
                 Ok(call) => call,
                 Err(failure) => {
-                    self.invalidate(discovered.generation).await;
-                    return Err(failure);
+                    if failure.stale_vm {
+                        self.invalidate(discovered.generation).await;
+                    }
+                    return Err(failure.error);
                 }
             };
             let timing = ConnectTiming {
@@ -205,9 +215,11 @@ impl MuseCore {
         let handshake = Instant::now();
         let (ws, noise) = match self.connect(&discovered).await {
             Ok(pair) => pair,
-            Err(err) => {
-                self.invalidate(discovered.generation).await;
-                return Err(err);
+            Err(failure) => {
+                if failure.stale_vm {
+                    self.invalidate(discovered.generation).await;
+                }
+                return Err(failure.error);
             }
         };
         info!(
