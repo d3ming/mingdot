@@ -301,6 +301,10 @@ impl SatelliteDaemon {
                     }
                 }
                 Some(()) = button_rx.recv() => {
+                    if !welcomed {
+                        info!("Ignoring Action button before the bridge's Welcome");
+                        continue;
+                    }
                     info!("Action button pressed; sending toggle trigger");
                     if !session_state.is_active() {
                         local_trigger_armed_until = Some(Instant::now() + LOCAL_TRIGGER_ARM_WINDOW);
