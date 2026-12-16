@@ -53,7 +53,7 @@ quote feed and four-camera view on the Mingdot desk build.
 [![Release](https://img.shields.io/github/v/release/buddyh/dotdot)](https://github.com/buddyh/dotdot/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Turn a 2nd-generation Amazon Echo Dot (`biscuit`) running [Nura / postmarketOS](https://github.com/liamtw22/pmaports-biscuit/blob/main/installer/INSTALL.md) into a low-latency Wi-Fi voice satellite for **ChatGPT Dot**, **Meta Muse**, or any open, self-hosted voice AI stack — compiled into a single Rust binary (`dotdot`).
+Turn a 2nd-generation Amazon Echo Dot (`biscuit`) running [Nura / postmarketOS](https://github.com/liamtw22/pmaports-biscuit/blob/main/installer/INSTALL.md) into a low-latency Wi-Fi voice satellite for **ChatGPT Dot** or **Meta Muse** — compiled into a single Rust binary (`dotdot`).
 
 **[Watch the video demo on X →](https://x.com/buddyhadry/status/2131060566861213874)**
 
@@ -61,7 +61,7 @@ Turn a 2nd-generation Amazon Echo Dot (`biscuit`) running [Nura / postmarketOS](
 >
 > `dotdot` is an independent open-source project and is **not** affiliated with, endorsed by, or sponsored by Amazon, OpenAI, or Meta.
 >
-> The optional `chatgpt-dot-call` backend drives **your own** browser profile on your own machine via Chrome DevTools Protocol (CDP) and isolated PipeWire virtual audio devices. You are solely responsible for complying with the Terms of Use of any third-party service you connect. If you prefer zero browser automation, use the native `muse-gadget-call` backend (Meta's official Muse Gadget SDK protocol) or the built-in `modular-pipeline` backend (any OpenAI-compatible STT + LLM + TTS endpoints).
+> The optional `chatgpt-dot-call` backend drives **your own** browser profile on your own machine via Chrome DevTools Protocol (CDP) and isolated PipeWire virtual audio devices. You are solely responsible for complying with the Terms of Use of any third-party service you connect. If you prefer zero browser automation, use the native `muse-gadget-call` backend (Meta's official Muse Gadget SDK protocol).
 
 ---
 
@@ -82,15 +82,15 @@ A single Rust binary (`dotdot`, crate `dotdot-bridge`) runs both sides of the li
 |  Mic Hub (/run/biscuit-mic/{assistant,     |                                  |  Backend B: muse-gadget-call (pure Rust)         |
 |           call}.sock) & PipeWire playback  |                                  |    Noise XX + /voice/realtime (zero browser)     |
 |                                            |                                  |                                                  |
-|  OpenRC service: dotdot-satellite          |                                  |  Backend C: modular-pipeline                     |
-|  (taskset -c 1-3, stored in /var/lib/dotdot)|                                 |    RMS VAD -> STT -> LLM -> TTS                  |
+|  OpenRC service: dotdot-satellite          |                                  |                                                  |
+|  (taskset -c 1-3, stored in /var/lib/dotdot)|                                 |                                                  |
 +--------------------------------------------+                                  +--------------------------------------------------+
 ```
 
 - **Zero idle audio streaming:** Audio only leaves the Echo Dot when you press the Action button or speak a local on-device wake word.
 - **Multiple satellites:** An Echo Dot and Echo Show 5 can stay connected to the same bridge URL with the existing bridge token. They share one voice turn at a time, using the bridge's existing Meta Muse pairing. Only the satellite that starts a turn can send or receive that turn's audio. If the bridge is busy, try the wake word or action button again when the other turn ends; requests aren't queued. A device enrolled with its own token replaces its older connection, and ends that connection's turn, when it reconnects. Satellites that share the bridge token may share a `device_id`. The bridge drops a satellite that sends nothing for 30 seconds, and pings each one every 10 seconds.
 - **Multi-assistant & custom wake words:** Configure one or more assistants (e.g., `"Hey Dot"` → ChatGPT Dot, `"Hey Muse"` → Meta Muse, or any custom phrases) in `[bridge.routes]` and `satellite.wake_word_phrase`.
-- **Desktop audio isolation:** For `chatgpt-dot-call`, the bridge creates dedicated PipeWire virtual nodes (`dotdot_mic_sink`, `dotdot_mic`, `dotdot_spk_sink`) without touching your default mic or speakers. Native API backends like `muse-gadget-call` and `modular-pipeline` don't need Chrome or PipeWire at all.
+- **Desktop audio isolation:** For `chatgpt-dot-call`, the bridge creates dedicated PipeWire virtual nodes (`dotdot_mic_sink`, `dotdot_mic`, `dotdot_spk_sink`) without touching your default mic or speakers. The native `muse-gadget-call` backend doesn't need Chrome or PipeWire at all.
 - **CPU isolation on the Echo Dot:** The OpenRC service pins `dotdot satellite` to CPUs `1-3` via `taskset`, leaving CPU `0` clear for Wi-Fi, USB, and kernel IRQs.
 
 ### LED Ring States
@@ -117,7 +117,7 @@ A single Rust binary (`dotdot`, crate `dotdot-bridge`) runs both sides of the li
 
 ### Linux Host (Bridge)
 - Linux (`x86_64` or `aarch64`) on the same LAN or Tailscale network as the Echo Dot.
-- **PipeWire** (`pipewire`, `pipewire-pulse`, `pactl`, `pacat`) and **Google Chrome / Chromium** — only required if you enable `chatgpt-dot-call` (not needed for `muse-gadget-call` or `modular-pipeline`).
+- **PipeWire** (`pipewire`, `pipewire-pulse`, `pactl`, `pacat`) and **Google Chrome / Chromium** — only required if you enable `chatgpt-dot-call` (not needed for `muse-gadget-call`).
 - OpenSSH client (`ssh`) for `dotdot deploy`.
 
 ---
@@ -144,7 +144,7 @@ cargo install --locked --git https://github.com/buddyh/dotdot --tag v0.2.0 dotdo
 dotdot init
 ```
 
-The interactive wizard detects your LAN IP and Echo Dot mDNS hostname, creates `.env` (mode `0600` with a random 32-byte `DOTDOT_TOKEN`), lets you pick **one or multiple voice assistants** (`dot`, `muse`, `modular`), and lets you accept default wake words (`"hey dot"`, `"hey muse"`) or set **custom wake words** for each assistant.
+The interactive wizard detects your LAN IP and Echo Dot mDNS hostname, creates `.env` (mode `0600` with a random 32-byte `DOTDOT_TOKEN`), lets you pick **one or multiple voice assistants** (`dot`, `muse`), and lets you accept default wake words (`"hey dot"`, `"hey muse"`) or set **custom wake words** for each assistant.
 
 You can also script it non-interactively:
 
@@ -161,7 +161,6 @@ The first assistant handles the Action button. For several phrases on one assist
 
 - **ChatGPT Dot (`chatgpt-dot-call`):** Run `dotdot login` to open a visible Chrome window against `.chromium-profile/` and complete your one-time sign-in. Close the window once you land on your Dot page.
 - **Meta Muse (`muse-gadget-call`):** Follow the 3-minute one-time BLE pairing guide in **[docs/MUSE.md](docs/MUSE.md)** (no VM hosting or browser required).
-- **Modular API Pipeline (`modular-pipeline`):** Point `stt_base_url`, `llm_base_url`, and `tts_base_url` in `config.local.toml` at your OpenAI-compatible endpoints (e.g. Faster-Whisper, Ollama/llama.cpp, Kokoro/Piper). See [`config.example.toml`](config.example.toml).
 
 ### 4. Run diagnostics
 

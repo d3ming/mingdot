@@ -2,6 +2,11 @@
 
 All notable changes to `dotdot` (`dotdot-bridge`) are documented here.
 
+## [Unreleased]
+
+### Removed
+- The `modular-pipeline` backend (OpenAI-compatible STT + LLM + TTS). A config that selects it now fails to load with an error naming it; a leftover `[backends.modular_pipeline]` section is ignored.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

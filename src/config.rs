@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
@@ -27,41 +28,49 @@ pub enum ConfigError {
     SecretMissing { env_var: String, hint: String },
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum BackendKind {
     ChatgptDotCall,
     #[default]
     MuseGadgetCall,
-    ModularPipeline,
+}
+
+impl<'de> Deserialize<'de> for BackendKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match String::deserialize(deserializer)?.as_str() {
+            "chatgpt-dot-call" => Ok(Self::ChatgptDotCall),
+            "muse-gadget-call" => Ok(Self::MuseGadgetCall),
+            "modular-pipeline" => Err(D::Error::custom(
+                "backend `modular-pipeline` was removed; use `muse-gadget-call` or `chatgpt-dot-call`",
+            )),
+            other => Err(D::Error::unknown_variant(
+                other,
+                &["chatgpt-dot-call", "muse-gadget-call"],
+            )),
+        }
+    }
 }
 
 impl BackendKind {
     /// Ordered list of supported voice backends (used by `dotdot init` and help output).
     pub fn all() -> &'static [Self] {
-        &[
-            Self::ChatgptDotCall,
-            Self::MuseGadgetCall,
-            Self::ModularPipeline,
-        ]
+        &[Self::ChatgptDotCall, Self::MuseGadgetCall]
     }
 
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::ChatgptDotCall => "chatgpt-dot-call",
             Self::MuseGadgetCall => "muse-gadget-call",
-            Self::ModularPipeline => "modular-pipeline",
         }
     }
 
-    /// Short CLI/setup alias for this backend (e.g. `"dot"`, `"muse"`, `"modular"`).
+    /// Short CLI/setup alias for this backend (e.g. `"dot"`, `"muse"`).
     pub fn short_name(&self) -> &'static str {
         match self {
             Self::ChatgptDotCall => "dot",
             Self::MuseGadgetCall => "muse",
-            Self::ModularPipeline => "modular",
         }
     }
 
@@ -70,7 +79,6 @@ impl BackendKind {
         match self {
             Self::ChatgptDotCall => "ChatGPT Dot",
             Self::MuseGadgetCall => "Meta Muse",
-            Self::ModularPipeline => "Modular API Pipeline",
         }
     }
 
@@ -79,7 +87,6 @@ impl BackendKind {
         match self {
             Self::ChatgptDotCall => "hey dot",
             Self::MuseGadgetCall => "hey muse",
-            Self::ModularPipeline => "hey assistant",
         }
     }
 
@@ -91,7 +98,6 @@ impl BackendKind {
             "muse-gadget-call" | "muse_gadget_call" | "muse-api" | "muse" => {
                 Some(Self::MuseGadgetCall)
             }
-            "modular-pipeline" | "modular_pipeline" | "modular" => Some(Self::ModularPipeline),
             _ => None,
         }
     }
@@ -298,46 +304,6 @@ impl Default for ChatGptDotCallConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ModularPipelineConfig {
-    pub vad_rms_threshold: f64,
-    pub vad_silence_ms: u64,
-    pub max_utterance_sec: f64,
-    pub stt_base_url: String,
-    pub stt_model: String,
-    pub stt_api_key_env: String,
-    pub llm_base_url: String,
-    pub llm_model: String,
-    pub llm_api_key_env: String,
-    pub system_prompt: String,
-    pub tts_base_url: String,
-    pub tts_model: String,
-    pub tts_voice: String,
-    pub tts_api_key_env: String,
-}
-
-impl Default for ModularPipelineConfig {
-    fn default() -> Self {
-        Self {
-            vad_rms_threshold: 450.0,
-            vad_silence_ms: 900,
-            max_utterance_sec: 20.0,
-            stt_base_url: "http://127.0.0.1:8000/v1".to_string(),
-            stt_model: "whisper-1".to_string(),
-            stt_api_key_env: "STT_API_KEY".to_string(),
-            llm_base_url: "http://127.0.0.1:8080/v1".to_string(),
-            llm_model: "dot".to_string(),
-            llm_api_key_env: "LLM_API_KEY".to_string(),
-            system_prompt: "You are a concise, helpful voice assistant speaking through a smart speaker. Reply in natural spoken sentences without markdown.".to_string(),
-            tts_base_url: "http://127.0.0.1:8880/v1".to_string(),
-            tts_model: "tts-1".to_string(),
-            tts_voice: "alloy".to_string(),
-            tts_api_key_env: "TTS_API_KEY".to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 pub struct MuseGadgetCallConfig {
     /// Directory containing paired Muse Gadget credentials (`identity.json`, `pairing.json`, optional `sdk_token`).
     pub state_dir: String,
@@ -382,7 +348,10 @@ impl Default for MuseGadgetCallConfig {
 pub struct BackendsConfig {
     pub chatgpt_dot_call: ChatGptDotCallConfig,
     pub muse_gadget_call: MuseGadgetCallConfig,
-    pub modular_pipeline: ModularPipelineConfig,
+    /// Section of the removed modular pipeline backend. Old config files still
+    /// carry it, so it is accepted and ignored.
+    #[serde(rename = "modular_pipeline", skip_serializing)]
+    _modular_pipeline: IgnoredAny,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -780,7 +749,8 @@ mod tests {
         assert!(AppConfig::load(&bad_thresh).is_err());
     }
 
-    /// stated-rule (lead brief): bad frame size, route keys and timeout order fail at load.
+    /// stated-rule (lead brief): bad frame size, route keys, timeout order and a
+    /// removed backend fail at load; a removed backend's leftover section does not.
     #[test]
     fn load_rejects_bad_frame_ms_route_keys_and_timeout_order() {
         let dir = tempdir().unwrap();
@@ -803,9 +773,20 @@ mod tests {
         let routes = load(&routes).unwrap_err().to_string();
         assert!(routes.contains("`hey_dto`"), "{routes}");
         let good = format!(
-            "{wake}[bridge.routes]\nHey-Muse = \"muse-gadget-call\"\njarvis = \"modular-pipeline\"\n"
+            "{wake}[bridge.routes]\nHey-Muse = \"muse-gadget-call\"\njarvis = \"chatgpt-dot-call\"\n"
         );
         load(&good).unwrap();
+        load("[backends.modular_pipeline]\nllm_model = \"x\"\n").unwrap();
+        for selecting in [
+            "[bridge]\nbackend = \"modular-pipeline\"\n",
+            "[bridge.routes]\njarvis = \"modular-pipeline\"\n",
+        ] {
+            let removed = load(selecting).unwrap_err().to_string();
+            assert!(
+                removed.contains("`modular-pipeline` was removed"),
+                "{removed}"
+            );
+        }
         let timeouts = "[bridge]\nidle_timeout_sec = 20\n[backends.muse_gadget_call]\nsilence_timeout_sec = 20\n";
         let timeouts = load(timeouts).unwrap_err().to_string();
         assert!(timeouts.contains("silence_timeout_sec"), "{timeouts}");

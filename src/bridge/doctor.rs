@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use crate::backends::chatgpt_dot;
 use crate::cdp::find_chrome_binary;
-use crate::config::{AppConfig, BackendKind, resolve_optional_secret};
+use crate::config::{AppConfig, BackendKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
@@ -166,34 +166,6 @@ pub async fn run_doctor(
             CheckStatus::Fail,
             format!("{token_var}=UNSET{dotenv_note} (run `dotdot init`)"),
         ),
-    }
-
-    // Optional modular API keys (never prints values!).
-    if config.bridge.backend == BackendKind::ModularPipeline {
-        let mp = &config.backends.modular_pipeline;
-        let stt = if resolve_optional_secret(&mp.stt_api_key_env, dotenv_path).is_some() {
-            "SET"
-        } else {
-            "UNSET"
-        };
-        let llm = if resolve_optional_secret(&mp.llm_api_key_env, dotenv_path).is_some() {
-            "SET"
-        } else {
-            "UNSET"
-        };
-        let tts = if resolve_optional_secret(&mp.tts_api_key_env, dotenv_path).is_some() {
-            "SET"
-        } else {
-            "UNSET"
-        };
-        report.push(
-            "modular-keys",
-            CheckStatus::Ok,
-            format!(
-                "{}={stt}, {}={llm}, {}={tts}",
-                mp.stt_api_key_env, mp.llm_api_key_env, mp.tts_api_key_env
-            ),
-        );
     }
 
     let active = config.bridge.active_backends();
@@ -438,7 +410,7 @@ mod tests {
         std::fs::write(&env_path, format!("DOTDOT_TOKEN={secret}\n")).unwrap();
 
         let mut cfg = AppConfig::default();
-        cfg.bridge.backend = BackendKind::ModularPipeline;
+        cfg.bridge.backend = BackendKind::ChatgptDotCall;
         cfg.bridge.auth_token_env = "DOTDOT_TOKEN".to_string();
 
         let report = run_doctor(&cfg, Some(&env_path), false, false)

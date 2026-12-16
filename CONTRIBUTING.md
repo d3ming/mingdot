@@ -47,7 +47,7 @@ dotdot/
 │   ├── pipewire.rs                    # Isolated PipeWire virtual mic/speaker bus
 │   ├── cdp.rs                         # Minimal Chrome DevTools Protocol client
 │   ├── bridge/                        # WebSocket bridge server + session lifecycle
-│   ├── backends/                      # Voice backends (`chatgpt-dot-call`, `modular-pipeline`)
+│   ├── backends/                      # Voice backends (`chatgpt-dot-call`, `muse-gadget-call`)
 │   ├── satellite/                     # Echo Dot daemon (mic hub, LED ring, evdev, wake word)
 │   └── cli/                           # `init`, `login`, `doctor`, `deploy`, `install-service`
 ├── deploy/

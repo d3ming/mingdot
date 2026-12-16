@@ -43,7 +43,7 @@ enum Commands {
         /// Accept detected defaults without prompting.
         #[arg(long)]
         non_interactive: bool,
-        /// Comma-separated voice assistants to enable (e.g. `dot`, `muse`, `dot,muse`, `modular`).
+        /// Comma-separated voice assistants to enable (e.g. `dot`, `muse`, `dot,muse`).
         #[arg(long)]
         assistants: Option<String>,
         /// Custom wake-word mappings (`backend=phrase`, repeatable, e.g. `--wake-word dot="hey jarvis" --wake-word muse="hey muse"`).
@@ -206,17 +206,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Login { config } => {
             let cfg = AppConfig::load(&config)?;
-            let active = cfg.bridge.active_backends();
-            if active.contains(&BackendKind::ChatgptDotCall) {
-                run_interactive_login(&cfg).await?;
-            } else if active.contains(&BackendKind::MuseGadgetCall) {
+            if !cfg
+                .bridge
+                .active_backends()
+                .contains(&BackendKind::ChatgptDotCall)
+            {
                 anyhow::bail!(
                     "`muse-gadget-call` uses paired Muse Gadget SDK credentials in {} (no Chrome login needed); see docs/MUSE.md to pair via `musegadget pair`",
                     cfg.resolve_muse_gadget_state_dir().display()
                 );
-            } else {
-                anyhow::bail!("`modular-pipeline` does not require browser login");
             }
+            run_interactive_login(&cfg).await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Doctor {

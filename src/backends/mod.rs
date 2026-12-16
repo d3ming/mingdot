@@ -1,6 +1,5 @@
 pub mod browser_call;
 pub mod chatgpt_dot;
-pub mod modular;
 pub mod muse_gadget;
 
 use std::collections::HashMap;
@@ -82,9 +81,6 @@ pub fn create_backend_for_kind(
         BackendKind::ChatgptDotCall => Arc::new(chatgpt_dot::ChatGptDotBackend::new(config)),
         BackendKind::MuseGadgetCall => {
             Arc::new(muse_gadget::MuseGadgetBackend::new(config, dotenv_path))
-        }
-        BackendKind::ModularPipeline => {
-            Arc::new(modular::ModularPipelineBackend::new(config, dotenv_path))
         }
     }
 }
