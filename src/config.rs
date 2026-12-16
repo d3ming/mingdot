@@ -30,8 +30,8 @@ pub enum ConfigError {
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum BackendKind {
-    #[default]
     ChatgptDotCall,
+    #[default]
     MuseGadgetCall,
     ModularPipeline,
 }
@@ -151,7 +151,7 @@ impl Default for BridgeConfig {
             host: "0.0.0.0".to_string(),
             port: 8765,
             auth_token_env: "DOTDOT_TOKEN".to_string(),
-            backend: BackendKind::ChatgptDotCall,
+            backend: BackendKind::default(),
             routes: HashMap::new(),
             local_devices: HashMap::new(),
             idle_timeout_sec: 90,
