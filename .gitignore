@@ -23,3 +23,7 @@ models/
 *.swo
 .vscode/
 .idea/
+
+# Agent worktrees and side build dirs (the project-local skill under .claude/skills/ is tracked)
+.claude/worktrees/
+target-dot/
