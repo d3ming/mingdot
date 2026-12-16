@@ -33,6 +33,9 @@ const PING_INTERVAL: Duration = Duration::from_secs(20);
 const READ_LIVENESS_TIMEOUT: Duration = Duration::from_secs(55);
 /// Window after a local button/wake-word trigger during which the satellite permits opening `call.sock`.
 const LOCAL_TRIGGER_ARM_WINDOW: Duration = Duration::from_secs(30);
+/// How long the call mic stays open after a wake word without any bridge state.
+/// The bridge answers a trigger at once and buffers 5 s of uplink while it admits the call.
+const WAKE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Local safety cap on continuous uplink capture independent of bridge watchdogs.
 const LOCAL_MAX_CALL_DURATION: Duration = Duration::from_secs(1800);
 
@@ -220,6 +223,8 @@ impl SatelliteDaemon {
         let mut session_state = SessionState::Idle;
         let mut local_trigger_armed_until: Option<Instant> = None;
         let mut local_call_started_at: Option<Instant> = None;
+        // Set while a wake-word call streams uplink before the bridge's first state.
+        let mut wake_ack_deadline: Option<Instant> = None;
         let mut codec_hold = CodecCallHold::default();
         let mut codec_refresh = tokio::time::interval(Duration::from_secs(5));
         codec_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -252,6 +257,7 @@ impl SatelliteDaemon {
                         warn!("Local maximum call duration reached; stopping uplink and sending stop trigger");
                         local_call_started_at = None;
                         local_trigger_armed_until = None;
+                        wake_ack_deadline = None;
                         codec_hold.set_active(false);
                         stop_uplink_capture(&mut uplink_task);
                         let stop = ControlMessage::Trigger {
@@ -275,7 +281,7 @@ impl SatelliteDaemon {
                     info!(muted, "Hardware mute changed");
                     if muted {
                         stop_uplink_capture(&mut uplink_task);
-                    } else if session_state.is_active()
+                    } else if (session_state.is_active() || wake_ack_deadline.is_some())
                         && local_call_started_at.is_some()
                         && uplink_task.is_none()
                     {
@@ -310,7 +316,7 @@ impl SatelliteDaemon {
                         debug!(%keyword, "Ignoring wake word while hardware muted");
                         continue;
                     }
-                    if session_state.is_active() {
+                    if session_state.is_active() || local_call_started_at.is_some() {
                         debug!(%keyword, "Ignoring wake word during active call");
                         continue;
                     }
@@ -324,9 +330,43 @@ impl SatelliteDaemon {
                     if let Err(err) = ws_sink.send(Message::Text(msg.to_json()?.into())).await {
                         break Err(err.into());
                     }
+                    // The bridge buffers uplink from the trigger on, so open the call mic
+                    // now instead of after the state round trip; speech right after the
+                    // wake word would otherwise be lost. A bridge Idle closes it again.
+                    local_call_started_at = Some(Instant::now());
+                    wake_ack_deadline = Some(Instant::now() + WAKE_ACK_TIMEOUT);
+                    is_call_active.store(true, Ordering::Release);
+                    codec_hold.set_active(true);
+                    if !is_muted.load(Ordering::Acquire) && uplink_task.is_none() {
+                        uplink_task = Some(spawn_uplink_capture(
+                            call_sock_path.clone(),
+                            frame_bytes,
+                            is_muted.clone(),
+                            uplink_tx.clone(),
+                        ));
+                    }
+                }
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                    wake_ack_deadline.unwrap_or_else(Instant::now),
+                )), if wake_ack_deadline.is_some() => {
+                    warn!("Bridge did not answer the wake-word trigger; closing the call mic");
+                    wake_ack_deadline = None;
+                    local_call_started_at = None;
+                    local_trigger_armed_until = None;
+                    is_call_active.store(false, Ordering::Release);
+                    codec_hold.set_active(false);
+                    stop_uplink_capture(&mut uplink_task);
+                    let stop = ControlMessage::Trigger {
+                        action: TriggerAction::Stop,
+                        source: TriggerSource::WakeWord,
+                        keyword: None,
+                    };
+                    if let Err(err) = ws_sink.send(Message::Text(stop.to_json()?.into())).await {
+                        break Err(err.into());
+                    }
                 }
                 Some(pcm) = uplink_rx.recv() => {
-                    if !session_state.is_active()
+                    if !(session_state.is_active() || wake_ack_deadline.is_some())
                         || local_call_started_at.is_none()
                         || is_muted.load(Ordering::Acquire)
                     {
@@ -355,6 +395,7 @@ impl SatelliteDaemon {
                         Message::Text(text) => {
                             match ControlMessage::from_json(&text) {
                                 Ok(ControlMessage::Welcome { backend, session_state: st, .. }) => {
+                                    wake_ack_deadline = None;
                                     info!(
                                         url = %sat.bridge_url,
                                         %backend,
@@ -380,6 +421,7 @@ impl SatelliteDaemon {
                                     codec_hold.set_active(local_call_started_at.is_some());
                                 }
                                 Ok(ControlMessage::State { state, reason }) => {
+                                    wake_ack_deadline = None;
                                     update_session_state(
                                         &mut session_state,
                                         state,
@@ -672,4 +714,248 @@ fn spawn_uplink_capture(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream, UnixListener};
+    use tokio_tungstenite::{WebSocketStream, accept_async};
+
+    use super::*;
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+    const MIC_BYTE: u8 = 0x11;
+
+    /// Fake Nura `call.sock`: streams one frame every 5 ms to each client and
+    /// reports when a client connects and when it goes away.
+    struct Mic {
+        opened: mpsc::UnboundedReceiver<()>,
+        closed: mpsc::UnboundedReceiver<()>,
+    }
+
+    fn fake_call_sock(path: &std::path::Path, frame_bytes: usize) -> Mic {
+        let listener = UnixListener::bind(path).unwrap();
+        let (opened_tx, opened) = mpsc::unbounded_channel();
+        let (closed_tx, closed) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = opened_tx.send(());
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let frame = vec![MIC_BYTE; frame_bytes];
+                    while stream.write_all(&frame).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    let _ = closed_tx.send(());
+                });
+            }
+        });
+        Mic { opened, closed }
+    }
+
+    struct Bridge(WebSocketStream<TcpStream>);
+
+    impl Bridge {
+        async fn recv(&mut self) -> Message {
+            tokio::time::timeout(DEADLINE, self.0.next())
+                .await
+                .expect("satellite sent nothing before the deadline")
+                .expect("satellite closed the socket")
+                .unwrap()
+        }
+
+        async fn recv_control(&mut self) -> ControlMessage {
+            loop {
+                if let Message::Text(text) = self.recv().await {
+                    return ControlMessage::from_json(&text).unwrap();
+                }
+            }
+        }
+
+        async fn send(&mut self, msg: ControlMessage) {
+            self.0
+                .send(Message::Text(msg.to_json().unwrap().into()))
+                .await
+                .unwrap();
+        }
+
+        async fn state(&mut self, state: SessionState, reason: Option<&str>) {
+            self.send(ControlMessage::State {
+                state,
+                reason: reason.map(str::to_owned),
+            })
+            .await;
+        }
+
+        /// Pings and returns every uplink frame the satellite sent before its pong.
+        async fn uplink_until_pong(&mut self) -> Vec<AudioFrame> {
+            self.send(ControlMessage::Ping { ts: 7.0 }).await;
+            let mut frames = Vec::new();
+            loop {
+                match self.recv().await {
+                    Message::Binary(bytes) => frames.push(AudioFrame::decode(&bytes).unwrap()),
+                    Message::Text(text) => match ControlMessage::from_json(&text).unwrap() {
+                        ControlMessage::Pong { .. } => return frames,
+                        other => panic!("unexpected control message {other:?}"),
+                    },
+                    _ => {}
+                }
+            }
+        }
+
+        async fn uplink_frame(&mut self) -> AudioFrame {
+            loop {
+                if let Message::Binary(bytes) = self.recv().await {
+                    return AudioFrame::decode(&bytes).unwrap();
+                }
+            }
+        }
+
+        async fn expect_wake_trigger(&mut self) {
+            assert_eq!(
+                self.recv_control().await,
+                ControlMessage::Trigger {
+                    action: TriggerAction::Start,
+                    source: TriggerSource::WakeWord,
+                    keyword: Some("alexa".into()),
+                }
+            );
+        }
+    }
+
+    /// Runs the real satellite connection loop against a scripted bridge and a
+    /// fake call microphone, then shuts it down.
+    async fn with_satellite<F, Fut>(muted: bool, script: F)
+    where
+        F: FnOnce(Bridge, Mic, mpsc::Sender<String>) -> Fut,
+        Fut: Future<Output = Bridge>,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = AppConfig::default();
+        config.satellite.bridge_url = format!("ws://{}", listener.local_addr().unwrap());
+        config.satellite.call_mic_sock = dir.path().join("call.sock").display().to_string();
+        let mic = fake_call_sock(
+            std::path::Path::new(&config.satellite.call_mic_sock),
+            config.pipewire.frame_bytes().max(DEFAULT_FRAME_BYTES),
+        );
+        let daemon = SatelliteDaemon::new(config, "token".into());
+
+        let ring = RingController::new(dir.path().join("ring"));
+        let earcon = EarconPlayer::new(dir.path().display().to_string(), false);
+        let (playback_tx, _playback_rx) = mpsc::channel(32);
+        let is_muted = Arc::new(AtomicBool::new(muted));
+        let is_call_active = Arc::new(AtomicBool::new(false));
+        let (_mute_tx, mut mute_rx) = watch::channel(muted);
+        let (_button_tx, mut button_rx) = mpsc::channel(4);
+        let (wake_tx, mut wake_rx) = mpsc::channel(4);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let satellite = daemon.run_connection(
+            &ring,
+            &earcon,
+            &playback_tx,
+            &is_muted,
+            &is_call_active,
+            &mut mute_rx,
+            &mut button_rx,
+            &mut wake_rx,
+            &mut shutdown_rx,
+        );
+        let bridge = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut bridge = Bridge(accept_async(tcp).await.unwrap());
+            assert!(matches!(
+                bridge.recv_control().await,
+                ControlMessage::Hello { .. }
+            ));
+            bridge
+                .send(ControlMessage::Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    backend: "test".into(),
+                    session_state: SessionState::Idle,
+                    audio_format: AudioFormat::default(),
+                })
+                .await;
+            // Wake only once the satellite has taken in the Welcome.
+            bridge.uplink_until_pong().await;
+            // Keep the bridge socket open until the satellite has seen shutdown.
+            let bridge = script(bridge, mic, wake_tx).await;
+            shutdown_tx.send(true).unwrap();
+            bridge
+        };
+        let (result, _bridge) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(satellite, bridge)
+        })
+        .await
+        .expect("satellite test hung");
+        result.unwrap();
+    }
+
+    /// failure-seen: the Dot held its call mic shut until the bridge's first
+    /// state, so speech right after the wake word never reached the bridge.
+    #[tokio::test]
+    async fn wake_word_streams_uplink_before_the_first_bridge_state() {
+        with_satellite(false, |mut bridge, mut mic, wake| async move {
+            wake.send("alexa".into()).await.unwrap();
+            bridge.expect_wake_trigger().await;
+
+            let frame = bridge.uplink_frame().await;
+            assert_eq!(frame.kind, AudioFrameKind::Uplink);
+            assert!(frame.pcm.iter().all(|&b| b == MIC_BYTE));
+
+            // The bridge's Listening confirms the call without reopening the mic.
+            bridge.state(SessionState::Listening, None).await;
+            bridge.uplink_until_pong().await;
+            let frame = bridge.uplink_frame().await;
+            assert!(frame.pcm.iter().all(|&b| b == MIC_BYTE));
+            mic.opened.recv().await.unwrap();
+            assert!(mic.opened.try_recv().is_err(), "call mic opened twice");
+            bridge
+        })
+        .await;
+    }
+
+    /// stated-rule: a hardware-muted Dot never opens its call mic or triggers.
+    #[tokio::test]
+    async fn muted_wake_word_sends_nothing_and_keeps_the_mic_closed() {
+        with_satellite(true, |mut bridge, mut mic, wake| async move {
+            wake.send("alexa".into()).await.unwrap();
+            assert!(bridge.uplink_until_pong().await.is_empty());
+            assert!(bridge.uplink_until_pong().await.is_empty());
+            assert!(
+                mic.opened.try_recv().is_err(),
+                "call mic opened while muted"
+            );
+            bridge
+        })
+        .await;
+    }
+
+    /// stated-rule: when the bridge refuses the call (`bridge_busy`), the Dot
+    /// closes its mic, stops sending, and answers the next wake word.
+    #[tokio::test]
+    async fn bridge_busy_closes_the_mic_and_returns_to_idle() {
+        with_satellite(false, |mut bridge, mut mic, wake| async move {
+            wake.send("alexa".into()).await.unwrap();
+            bridge.expect_wake_trigger().await;
+            bridge.uplink_frame().await;
+
+            bridge.state(SessionState::Idle, Some("bridge_busy")).await;
+            tokio::time::timeout(DEADLINE, mic.closed.recv())
+                .await
+                .expect("call mic still open after bridge_busy")
+                .unwrap();
+            bridge.uplink_until_pong().await;
+            assert!(bridge.uplink_until_pong().await.is_empty());
+
+            wake.send("alexa".into()).await.unwrap();
+            bridge.expect_wake_trigger().await;
+            bridge
+        })
+        .await;
+    }
 }
