@@ -6,3 +6,4 @@ mod markets;
 pub mod server;
 pub mod service;
 pub mod volume;
+mod worker;

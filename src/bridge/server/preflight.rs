@@ -1,5 +1,5 @@
 use super::*;
-use crate::backends::modular::UtteranceVad;
+use crate::audio::UtteranceVad;
 use crate::bridge::gaoming::{CAPTURE_MS, ENDPOINT_MS, Timing, parse};
 
 impl SharedState {

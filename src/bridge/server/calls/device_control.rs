@@ -1,6 +1,6 @@
 use super::*;
-use crate::bridge::gaoming::Worker;
 use crate::bridge::volume::{VolumeCommand, native_percent, volume_stream_command};
+use crate::bridge::worker::Worker;
 use crate::config::{LocalDeviceKind, resolve_secret};
 use crate::protocol::{DeviceVolumeAction, DeviceVolumeStatus as Status, NativeVolume};
 use serde_json::json;

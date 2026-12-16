@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tracing::{debug, info, warn};
 
-use crate::backends::muse_gadget::resample_pcm16_linear;
+use crate::audio::resample_pcm16_linear;
 use crate::backends::{BackendError, BackendEvent, VoiceBackend};
 use crate::config::{AppConfig, BackendKind};
 use crate::protocol::{

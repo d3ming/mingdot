@@ -2,16 +2,15 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use base64::Engine;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{sleep, timeout};
 
@@ -19,11 +18,11 @@ use super::Turn;
 use super::bedroom::{self, Bedroom, Outcome, Reply};
 use super::intent::{Action, Intent, Phrase, Target, Volume};
 use crate::bridge::volume::{VolumeCommand, native_percent, volume_stream_command};
+use crate::bridge::worker::Worker;
 use crate::config::{AppConfig, GaomingConfig};
 
 const READ_MS: u64 = 650;
 const WRITE_MS: u64 = 1_250;
-const MAX_LINE: u64 = 512 * 1024;
 const HA_EXECUTOR_COMMAND: &str = r#""$HOME/Projects/mars/omarchy/scripts/ha-executor" stream"#;
 
 pub(in crate::bridge) type Job<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -66,49 +65,6 @@ pub(in crate::bridge) trait Services: Send + Sync {
     fn execute(&self, intent: Intent, turn: Arc<Turn>) -> Job<'_, Execution>;
     fn confirmation(&self, phrase: Phrase) -> Vec<u8>;
     fn record(&self, _timing: super::Timing) {}
-}
-
-pub(in crate::bridge) struct Worker {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-impl Worker {
-    pub(in crate::bridge) fn spawn(mut command: Command) -> Result<Self> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        let input = child.stdin.take().context("worker stdin")?;
-        let output = BufReader::new(child.stdout.take().context("worker stdout")?);
-        Ok(Self {
-            child,
-            input,
-            output,
-        })
-    }
-
-    async fn reply(&mut self) -> Result<Value> {
-        let mut line = Vec::new();
-        (&mut self.output)
-            .take(MAX_LINE)
-            .read_until(b'\n', &mut line)
-            .await?;
-        ensure!(line.last() == Some(&b'\n'), "missing worker response");
-        Ok(serde_json::from_slice(&line)?)
-    }
-
-    pub(in crate::bridge) async fn exchange(&mut self, request: Value) -> Result<Value> {
-        let mut data = serde_json::to_vec(&request)?;
-        ensure!(data.len() < MAX_LINE as usize, "worker request too large");
-        data.push(b'\n');
-        self.input.write_all(&data).await?;
-        self.input.flush().await?;
-        self.reply().await
-    }
 }
 
 pub(in crate::bridge) struct GaomingRuntime {

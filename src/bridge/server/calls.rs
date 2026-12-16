@@ -119,7 +119,7 @@ pub(super) struct BridgeState {
     shutting_down: bool,
     pending_volume: Option<PendingVolume>,
     volume_serial: Arc<Mutex<()>>,
-    dot_volume_worker: Arc<Mutex<Option<crate::bridge::gaoming::Worker>>>,
+    dot_volume_worker: Arc<Mutex<Option<crate::bridge::worker::Worker>>>,
     next_volume_request: u64,
 }
 

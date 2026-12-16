@@ -11,7 +11,7 @@ pub(super) use intent::Phrase;
 pub(super) use intent::parse;
 #[cfg(test)]
 pub(super) use runtime::{AsrReply, Job};
-pub(super) use runtime::{Execution, GaomingRuntime, Services, Worker};
+pub(super) use runtime::{Execution, GaomingRuntime, Services};
 
 pub(super) const FRAME_BYTES: usize = 640;
 pub(super) const ENDPOINT_MS: u64 = 440;
