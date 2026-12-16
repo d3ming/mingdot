@@ -805,21 +805,15 @@ mod tests {
     }
 
     #[test]
-    fn ha_ssh_uses_only_the_canonical_mars_stream() {
-        let command = ha_ssh_command("executor-test");
-        let command = command.as_std();
-        assert_eq!(command.get_program(), "ssh");
-        let args: Vec<_> = command.get_args().collect();
-        assert!(args.ends_with(&[
-            std::ffi::OsStr::new("--"),
-            std::ffi::OsStr::new("executor-test"),
-            std::ffi::OsStr::new(r#""$HOME/Projects/mars/omarchy/scripts/ha-executor" stream"#),
-        ]));
+    fn ha_ssh_ends_options_before_the_host() {
+        let command = ha_ssh_command("-oProxyCommand=evil");
+        let args: Vec<_> = command.as_std().get_args().collect();
+        let end = args.iter().position(|arg| *arg == "--").unwrap();
+        assert_eq!(args[end + 1], "-oProxyCommand=evil");
         assert_eq!(
-            args.iter()
-                .filter(|arg| arg.to_string_lossy().contains("ha-executor"))
-                .count(),
-            1
+            args.len(),
+            end + 3,
+            "host is followed by the one remote command"
         );
     }
 

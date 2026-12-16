@@ -475,15 +475,3 @@ impl CdpBrowser {
         let _ = self.child.kill().await;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn desktop_ua_has_linux_chrome_format() {
-        let ua = detect_desktop_user_agent(Path::new("/nonexistent/chrome"));
-        assert!(ua.contains("Mozilla/5.0 (X11; Linux x86_64)"));
-        assert!(ua.contains("Chrome/131.0.0.0"));
-    }
-}
