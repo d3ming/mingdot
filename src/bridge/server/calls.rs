@@ -137,8 +137,10 @@ struct Call {
     reply_epoch: u64,
     awaiting_speech: bool,
     reply_cancelled: Option<Arc<AtomicBool>>,
-    // Set by an owner's reply interrupt: the call is ending, whatever its phase.
+    // Set by an owner's reply interrupt or stop: the call is ending, whatever its phase.
     interrupted: bool,
+    // The owner already got its terminal Idle; teardown must not repeat it.
+    idle_sent: bool,
     input_held: Option<bool>,
     origin: Option<VoiceOrigin>,
     muse_call_id: Option<String>,
@@ -251,6 +253,7 @@ impl BridgeState {
                 .reply_interrupt
                 .then(|| Arc::new(AtomicBool::new(false))),
             interrupted: false,
+            idle_sent: false,
             awaiting_speech: false,
             reply_epoch: FIRST_REPLY_EPOCH,
             input_held: None,
@@ -566,21 +569,43 @@ impl SharedState {
             }
             return;
         }
-        if let Some(call) = &state.call {
+        if let Some(call) = state.call.as_mut() {
             if call.owner == owner {
-                if action != TriggerAction::Start {
+                let ending = call.interrupted
+                    || call.state == SessionState::Idle
+                    || matches!(
+                        call.phase,
+                        CallPhase::Stopping | CallPhase::Starting { fallback: true }
+                    );
+                if action == TriggerAction::Start {
+                    // A live call ignores a repeat Start; an ending one cannot take it.
+                    if ending {
+                        state.send_state(owner, SessionState::Idle, Some("bridge_busy".into()));
+                    }
+                } else if !ending {
                     let id = call.id;
                     let verb = if action == TriggerAction::Stop {
                         "stop"
                     } else {
                         "toggle"
                     };
+                    let reason = format!("trigger_{verb}:{source}");
+                    if matches!(call.phase, CallPhase::Starting { fallback: false }) {
+                        // The start holds the transition lock for the whole
+                        // connect. End the call for the satellite now; stop_call
+                        // hangs up whatever the start admits.
+                        call.interrupted = true;
+                        call.idle_sent = true;
+                        call.state = SessionState::Idle;
+                        call.active.store(false, Ordering::Release);
+                        if let Some(fence) = &call.reply_cancelled {
+                            fence.store(true, Ordering::Release);
+                        }
+                        call.preroll.clear();
+                        state.send_state(owner, SessionState::Idle, Some(reason.clone()));
+                    }
                     let shared = self.clone();
-                    tokio::spawn(async move {
-                        shared
-                            .stop_call(id, format!("trigger_{verb}:{source}"))
-                            .await;
-                    });
+                    tokio::spawn(async move { shared.stop_call(id, reason).await });
                 }
             } else if action != TriggerAction::Stop {
                 state.send_state(owner, SessionState::Idle, Some("bridge_busy".into()));
@@ -715,14 +740,17 @@ impl SharedState {
                 };
                 self.fence_backend(kind).await;
                 let mut state = self.state.lock().await;
-                state.control(
-                    owner,
-                    ControlMessage::Error {
-                        code: code.into(),
-                        message: err.to_string(),
-                    },
-                );
-                state.send_state(owner, SessionState::Idle, Some("start_failed".into()));
+                // A stop during the connect already ended it for the satellite.
+                if !state.call.as_ref().is_some_and(|call| call.idle_sent) {
+                    state.control(
+                        owner,
+                        ControlMessage::Error {
+                            code: code.into(),
+                            message: err.to_string(),
+                        },
+                    );
+                    state.send_state(owner, SessionState::Idle, Some("start_failed".into()));
+                }
                 state.call = None;
             }
         }
@@ -843,7 +871,9 @@ impl SharedState {
                 "Negotiated reply stream closed"
             );
         }
-        state.send_state(owner, SessionState::Idle, Some(reason.clone()));
+        if !call.idle_sent {
+            state.send_state(owner, SessionState::Idle, Some(reason.clone()));
+        }
         info!(%reason, backend = self.backend_for_kind(kind).name(), "Voice call stopped");
     }
 
@@ -937,6 +967,7 @@ impl SharedState {
             }
             let Some(call) = state.call.as_mut().filter(|c| {
                 c.owner == owner
+                    && !c.interrupted
                     && (!c.fenced() || (c.awaiting_speech && c.active.load(Ordering::Acquire)))
             }) else {
                 return;
