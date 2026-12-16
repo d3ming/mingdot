@@ -391,7 +391,6 @@ async fn two_satellites_share_muse_without_sharing_audio_or_controls() {
     ping(&mut dot, 1.0).await;
     ping(&mut show, 2.0).await;
     trigger(&mut dot, TriggerAction::Start).await;
-    state(&mut dot, SessionState::Connecting).await;
     state(&mut dot, SessionState::Listening).await;
 
     send(&mut show, ControlMessage::Mute { muted: true }).await;
@@ -436,7 +435,6 @@ async fn two_satellites_share_muse_without_sharing_audio_or_controls() {
     finish.send(()).unwrap();
     state(&mut dot, SessionState::Idle).await;
     trigger(&mut show, TriggerAction::Start).await;
-    state(&mut show, SessionState::Connecting).await;
     state(&mut show, SessionState::Listening).await;
     muse.events
         .lock()
@@ -709,7 +707,6 @@ async fn absent_and_disabled_gaoming_match_legacy_wire_bytes_without_asr() {
         let (muse, address, stop) = launch_config(config, services.clone(), true).await;
         let mut dot = client(address).await;
         trigger(&mut dot, TriggerAction::Start).await;
-        let connecting = receive(&mut dot).await;
         let listening = receive(&mut dot).await;
         frame(&mut dot, &[41; FRAME_BYTES]).await;
         let pcm = receive(&mut dot).await;
@@ -719,14 +716,13 @@ async fn absent_and_disabled_gaoming_match_legacy_wire_bytes_without_asr() {
         assert_eq!(services.checks.load(Ordering::Relaxed), 0);
         assert_eq!(services.applies.load(Ordering::Relaxed), 0);
         stop.send(()).unwrap();
-        vec![connecting, listening, pcm, idle]
+        vec![listening, pcm, idle]
     }
     let absent = trace(toml::from_str("").unwrap()).await;
     let disabled = trace(toml::from_str("[gaoming]\nenabled=false\n").unwrap()).await;
     let legacy_selene = trace(toml::from_str("[selene_api]\nenabled=false\n").unwrap()).await;
     let legacy = trace(toml::from_str("[fast_path]\nenabled=false\n").unwrap()).await;
     let expected = vec![
-        Message::Text(r#"{"type":"state","state":"connecting"}"#.into()),
         Message::Text(r#"{"type":"state","state":"listening"}"#.into()),
         Message::Binary(
             AudioFrame {
@@ -794,7 +790,7 @@ async fn reply_interrupt_closes_the_call_and_a_new_wake_starts_fresh() {
     )
     .await;
     trigger(&mut show, TriggerAction::Start).await;
-    state(&mut show, SessionState::Connecting).await;
+    state(&mut show, SessionState::Listening).await;
     let context = read_control(&mut show).await;
     assert_eq!(
         context,
@@ -803,7 +799,6 @@ async fn reply_interrupt_closes_the_call_and_a_new_wake_starts_fresh() {
             reply_epoch: 1
         }
     );
-    state(&mut show, SessionState::Listening).await;
     let interrupt = ControlMessage::ReplyInterrupt {
         request_id: 7,
         call_id: 0,
@@ -840,7 +835,7 @@ async fn reply_interrupt_closes_the_call_and_a_new_wake_starts_fresh() {
     );
     // A second wake starts a fresh call whose uplink reaches the backend.
     trigger(&mut show, TriggerAction::Start).await;
-    state(&mut show, SessionState::Connecting).await;
+    state(&mut show, SessionState::Listening).await;
     assert_eq!(
         read_control(&mut show).await,
         ControlMessage::ReplyContext {
@@ -848,7 +843,6 @@ async fn reply_interrupt_closes_the_call_and_a_new_wake_starts_fresh() {
             reply_epoch: 1
         }
     );
-    state(&mut show, SessionState::Listening).await;
     frame(&mut show, &[66; FRAME_BYTES]).await;
     expect_audio(&mut show, AudioFrameKind::Downlink, &[66; FRAME_BYTES]).await;
     assert_eq!(muse.starts.load(Ordering::Relaxed), 2);
@@ -887,7 +881,7 @@ async fn reply_interrupt_while_connecting_closes_the_call_before_any_uplink() {
     )
     .await;
     trigger(&mut show, TriggerAction::Start).await;
-    state(&mut show, SessionState::Connecting).await;
+    state(&mut show, SessionState::Listening).await;
     assert!(matches!(
         read_control(&mut show).await,
         ControlMessage::ReplyContext { call_id: 0, .. }
@@ -931,7 +925,6 @@ async fn natural_idle_fences_old_events_before_a_second_owner_can_start() {
     let mut first = client(address).await;
     let mut second = connect_satellite(address, "mock-dot-2", false, true).await;
     trigger(&mut first, TriggerAction::Start).await;
-    state(&mut first, SessionState::Connecting).await;
     state(&mut first, SessionState::Listening).await;
     let (entered, in_stop) = oneshot::channel();
     let (finish, teardown) = oneshot::channel();
@@ -972,7 +965,6 @@ async fn natural_idle_fences_old_events_before_a_second_owner_can_start() {
         }
     );
     trigger(&mut second, TriggerAction::Start).await;
-    state(&mut second, SessionState::Connecting).await;
     state(&mut second, SessionState::Listening).await;
     frame(&mut second, &[66; FRAME_BYTES]).await;
     expect_audio(&mut second, AudioFrameKind::Downlink, &[66; FRAME_BYTES]).await;
@@ -1022,12 +1014,11 @@ async fn this_device_volume_uses_the_enrolled_show_and_correlates_native_reply()
     )
     .await;
     trigger(&mut foreign, TriggerAction::Start).await;
-    state(&mut foreign, SessionState::Connecting).await;
+    state(&mut foreign, SessionState::Listening).await;
     assert!(matches!(
         read_control(&mut foreign).await,
         ControlMessage::ReplyContext { call_id: 0, .. }
     ));
-    state(&mut foreign, SessionState::Listening).await;
     assert!(controls.origin(0).await.is_none());
     assert!(
         controls
@@ -1048,7 +1039,7 @@ async fn this_device_volume_uses_the_enrolled_show_and_correlates_native_reply()
     )
     .await;
     trigger(&mut show, TriggerAction::Start).await;
-    state(&mut show, SessionState::Connecting).await;
+    state(&mut show, SessionState::Listening).await;
     assert_eq!(
         read_control(&mut show).await,
         ControlMessage::ReplyContext {
@@ -1056,7 +1047,6 @@ async fn this_device_volume_uses_the_enrolled_show_and_correlates_native_reply()
             reply_epoch: 1
         }
     );
-    state(&mut show, SessionState::Listening).await;
     let origin = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if let Some(origin) = controls.origin(1).await {
@@ -1249,7 +1239,8 @@ async fn ping_and_uplink_flow_while_the_backend_is_still_connecting() {
     *muse.start_gate.lock().await = Some(admission);
     let mut dot = client(address).await;
     trigger(&mut dot, TriggerAction::Start).await;
-    state(&mut dot, SessionState::Connecting).await;
+    // Listening at the trigger: speech is buffered while Muse admits the call.
+    state(&mut dot, SessionState::Listening).await;
     let frames: Vec<Vec<u8>> = (0..PREROLL_MAX_FRAMES as i16 + 5)
         .map(|i| i.to_le_bytes().repeat(FRAME_BYTES / 2))
         .collect();
@@ -1273,13 +1264,25 @@ async fn ping_and_uplink_flow_while_the_backend_is_still_connecting() {
     );
 
     admit.send(()).unwrap();
-    state(&mut dot, SessionState::Listening).await;
+    // No second Listening after admission: the next frames are the echoed pre-roll.
     // The mock echoes each forwarded frame; wait for the last pre-roll frame.
     let last = frames.last().unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !matches!(receive(&mut dot).await, Message::Binary(packet)
-            if AudioFrame::decode(&packet).unwrap().pcm == *last)
-        {}
+        loop {
+            match receive(&mut dot).await {
+                Message::Binary(packet) if AudioFrame::decode(&packet).unwrap().pcm == *last => {
+                    break;
+                }
+                Message::Text(msg) => assert!(
+                    !matches!(
+                        ControlMessage::from_json(&msg).unwrap(),
+                        ControlMessage::State { .. }
+                    ),
+                    "repeated state after admission: {msg}"
+                ),
+                _ => {}
+            }
+        }
     })
     .await
     .unwrap();
@@ -1306,7 +1309,6 @@ async fn a_silent_satellite_releases_its_call_at_the_read_deadline() {
     .await;
     let mut gone = client(address).await;
     trigger(&mut gone, TriggerAction::Start).await;
-    state(&mut gone, SessionState::Connecting).await;
     state(&mut gone, SessionState::Listening).await;
     let (entered, in_stop) = oneshot::channel();
     let (finish, teardown) = oneshot::channel();
@@ -1324,7 +1326,7 @@ async fn a_silent_satellite_releases_its_call_at_the_read_deadline() {
     finish.send(()).unwrap();
     let mut next = connect_satellite(address, "mock-dot-2", false, true).await;
     trigger(&mut next, TriggerAction::Start).await;
-    state(&mut next, SessionState::Connecting).await;
+    state(&mut next, SessionState::Listening).await;
     assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
     drop(gone);
     shutdown.send(()).unwrap();
@@ -1342,7 +1344,6 @@ async fn unenrolled_satellites_sharing_a_device_id_both_stay_connected() {
     .await;
     let mut first = client(address).await;
     trigger(&mut first, TriggerAction::Start).await;
-    state(&mut first, SessionState::Connecting).await;
     state(&mut first, SessionState::Listening).await;
     let mut second = client(address).await;
     ping(&mut second, 1.0).await;
@@ -1407,7 +1408,6 @@ async fn uplink_gain_follows_show_enrollment_and_its_leveling_declaration() {
         let mut satellite =
             connect_with_features(address, device, false, false, bearer, features).await;
         start_when_free(&mut satellite).await;
-        state(&mut satellite, SessionState::Listening).await;
         frame(&mut satellite, &input).await;
         // MockMuse echoes the PCM it received as downlink.
         let Message::Binary(packet) = receive(&mut satellite).await else {
@@ -1437,7 +1437,7 @@ async fn start_when_free(satellite: &mut Socket) {
             trigger(satellite, TriggerAction::Start).await;
             match read_control(satellite).await {
                 ControlMessage::State {
-                    state: SessionState::Connecting,
+                    state: SessionState::Listening,
                     ..
                 } => break,
                 ControlMessage::State {
@@ -1473,7 +1473,7 @@ async fn an_enrolled_reconnect_supersedes_its_stale_connection_without_waiting()
     };
     let mut stale = show(address).await;
     trigger(&mut stale, TriggerAction::Start).await;
-    state(&mut stale, SessionState::Connecting).await;
+    state(&mut stale, SessionState::Listening).await;
 
     let reconnect = Instant::now();
     let mut fresh = show(address).await; // asserts Welcome { session_state: idle }
@@ -1505,7 +1505,6 @@ async fn an_enrolled_reconnect_supersedes_its_stale_connection_without_waiting()
         .unwrap();
     finish.send(()).unwrap();
     start_when_free(&mut fresh).await;
-    state(&mut fresh, SessionState::Listening).await;
     frame(&mut fresh, &[66; FRAME_BYTES]).await;
     expect_audio(&mut fresh, AudioFrameKind::Downlink, &[66; FRAME_BYTES]).await;
     assert_eq!(muse.starts.load(Ordering::Relaxed), 2);
@@ -1527,7 +1526,7 @@ async fn preroll_after_an_unmute_during_connect_reaches_an_unmuted_backend() {
     *muse.start_gate.lock().await = Some(admission);
     let mut dot = connect_satellite(address, "mock-dot", true, true).await;
     trigger(&mut dot, TriggerAction::Start).await;
-    state(&mut dot, SessionState::Connecting).await;
+    state(&mut dot, SessionState::Listening).await;
     send(&mut dot, ControlMessage::Mute { muted: false }).await;
     let frames: Vec<Vec<u8>> = (1..=3i16)
         .map(|i| i.to_le_bytes().repeat(FRAME_BYTES / 2))
@@ -1537,7 +1536,6 @@ async fn preroll_after_an_unmute_during_connect_reaches_an_unmuted_backend() {
     }
     ping(&mut dot, 1.0).await;
     admit.send(()).unwrap();
-    state(&mut dot, SessionState::Listening).await;
     for pcm in &frames {
         expect_audio(&mut dot, AudioFrameKind::Downlink, pcm).await;
     }
@@ -1559,7 +1557,7 @@ async fn disconnect_while_connecting_frees_the_call_slot() {
     *muse.start_gate.lock().await = Some(admission);
     let mut leaving = client(address).await;
     trigger(&mut leaving, TriggerAction::Start).await;
-    state(&mut leaving, SessionState::Connecting).await;
+    state(&mut leaving, SessionState::Listening).await;
     let mut next = connect_satellite(address, "mock-dot-2", false, true).await;
     drop(leaving);
     admit.send(()).unwrap();
@@ -1627,12 +1625,11 @@ async fn show_pcm_regression() {
             },
         )
         .await;
-        state(&mut show, SessionState::Connecting).await;
+        state(&mut show, SessionState::Listening).await;
         assert!(
             matches!(read_control(&mut show).await,ControlMessage::ReplyContext{call_id,reply_epoch:1} if call_id==turn as u64)
         );
         frame(&mut show, &pcm[..FRAME_BYTES]).await;
-        state(&mut show, SessionState::Listening).await;
         let listening = at.elapsed().as_micros();
         expect_audio(&mut show, AudioFrameKind::Downlink, &pcm[..FRAME_BYTES]).await;
         let audio = at.elapsed().as_micros();
@@ -1672,13 +1669,12 @@ async fn show_interrupt_mid_reply_accepts_next_turn_on_same_call() {
     let mut other =
         connect_with_features(address, "other", false, false, "local-test", features).await;
     trigger(&mut show, TriggerAction::Start).await;
-    state(&mut show, SessionState::Connecting).await;
+    state(&mut show, SessionState::Listening).await;
     let context = |reply_epoch| ControlMessage::ReplyContext {
         call_id: 0,
         reply_epoch,
     };
     assert_eq!(read_control(&mut show).await, context(1));
-    state(&mut show, SessionState::Listening).await;
     let tx = muse.events.lock().await.as_ref().unwrap().clone();
     let speaking = BackendEvent::State {
         state: SessionState::Speaking,
@@ -1768,13 +1764,12 @@ async fn show_held_reply_resumes_under_a_new_epoch_but_never_after_a_tap() {
     let mut show =
         connect_with_features(address, "mock-show", false, false, "local-test", features).await;
     trigger(&mut show, TriggerAction::Start).await;
-    state(&mut show, SessionState::Connecting).await;
+    state(&mut show, SessionState::Listening).await;
     let context = |reply_epoch| ControlMessage::ReplyContext {
         call_id: 0,
         reply_epoch,
     };
     assert_eq!(read_control(&mut show).await, context(1));
-    state(&mut show, SessionState::Listening).await;
     let tx = muse.events.lock().await.as_ref().unwrap().clone();
     let speaking = BackendEvent::State {
         state: SessionState::Speaking,
@@ -1863,7 +1858,6 @@ async fn desk_frames_are_opt_in_latest_only_and_deferred_through_calls() {
     assert!(matches!(receive(&mut show).await,Message::Text(msg) if msg.as_str()==first));
     ping(&mut legacy, 1.0).await;
     trigger(&mut show, TriggerAction::Start).await;
-    state(&mut show, SessionState::Connecting).await;
     state(&mut show, SessionState::Listening).await;
     let last = r#"{"type":"desk_markets","session":"AH"}"#;
     feed.publish("obsolete".into());

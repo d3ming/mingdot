@@ -27,6 +27,8 @@ const DEFAULT_NOISE_HOST: &str = "hatch.metaaivm.com";
 const NOISE_PARAMS: &str = "Noise_XX_25519_AESGCM_SHA256";
 const MAX_CHUNK_PAYLOAD: usize = 65_489;
 const MAX_NOISE_MSG: usize = 65_535;
+/// Uplink frames a live call queues before dropping; the bridge pre-roll must fit.
+pub(crate) const MUSE_UPLINK_QUEUE_FRAMES: usize = 256;
 const MUSE_SAMPLE_RATE: u32 = NATIVE_MUSE_SAMPLE_RATE;
 const ECHO_SAMPLE_RATE: u32 = 16_000;
 const UPLINK_16K_FRAME_SAMPLES: usize = 640; // 40ms @ 16 kHz -> 960 samples @ 24 kHz
@@ -1906,7 +1908,7 @@ impl VoiceBackend for MuseGadgetBackend {
                 let inner = self.inner.lock().await;
                 inner.events.clone()
             };
-            let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(128);
+            let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(MUSE_UPLINK_QUEUE_FRAMES);
             let (stop_tx, mut stop_rx) = oneshot::channel();
             let call_active_flag = Arc::clone(&self.call_active_flag);
             let muted_flag = Arc::clone(&self.muted_flag);

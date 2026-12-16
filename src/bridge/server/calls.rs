@@ -26,12 +26,14 @@ pub(super) struct Satellite {
 // a terminal Idle, still fit when a slow satellite lets its queue fill.
 pub(super) const CONTROL_RESERVE: usize = 32;
 
-// Uplink buffered while the backend call is still starting: 2.4 s of 20 ms
-// frames. It stays under Muse's 128-frame uplink queue, which drops on full,
-// so one flush cannot overflow it. Satellites stream continuously, so the
+// Uplink buffered while the backend call is still starting: 5 s of 20 ms
+// frames, above the slowest Muse admission seen (2.6 s) plus a spoken
+// question. It stays under Muse's 256-frame uplink queue, which drops on
+// full, so one flush cannot overflow it. Satellites stream continuously, so the
 // buffer fills with time rather than speech; a slow connect keeps the newest
 // audio (contiguous with live uplink) and logs how much it dropped.
-pub(super) const PREROLL_MAX_FRAMES: usize = 120;
+pub(super) const PREROLL_MAX_FRAMES: usize = 250;
+const _: () = assert!(PREROLL_MAX_FRAMES <= crate::backends::muse_gadget::MUSE_UPLINK_QUEUE_FRAMES);
 
 /// Hello feature: the satellite levels its own uplink, so the bridge adds no gain.
 pub(super) const UPLINK_LEVELED_V1: &str = "uplink_leveled_v1";
@@ -236,7 +238,14 @@ impl BridgeState {
             owner,
             kind,
             phase: CallPhase::Starting { fallback },
-            state: SessionState::Connecting,
+            // A direct call buffers uplink from the trigger on, so the speaker
+            // can talk while the backend admits it: show Listening at once.
+            // A fallback has already heard the turn and is waiting to replay it.
+            state: if fallback {
+                SessionState::Connecting
+            } else {
+                SessionState::Listening
+            },
             last_activity: Instant::now(),
             reply_cancelled: self.clients[&owner]
                 .reply_interrupt
@@ -396,10 +405,15 @@ impl BridgeState {
                 if cancelled {
                     return None;
                 }
-                call.state = state;
                 if state == SessionState::Speaking {
                     call.last_activity = Instant::now();
                 }
+                // The satellite already shows Listening from the trigger; a
+                // repeat would restart the Dot's ring animation.
+                if state == call.state && reason.is_none() {
+                    return None;
+                }
+                call.state = state;
                 self.send_state(owner, state, reason);
             }
             BackendEvent::DownlinkPcm(pcm) | BackendEvent::DownlinkPcm24k(pcm) => {
@@ -581,7 +595,7 @@ impl SharedState {
         }
         let kind = self.resolve_backend(keyword.as_deref());
         let id = state.reserve_call(owner, kind, false);
-        state.send_state(owner, SessionState::Connecting, None);
+        state.send_state(owner, SessionState::Listening, None);
         state.announce_reply_context(owner, id);
         let shared = self.clone();
         tokio::spawn(async move {

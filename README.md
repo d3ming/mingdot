@@ -100,8 +100,8 @@ A single Rust binary (`dotdot`, crate `dotdot-bridge`) runs both sides of the li
 | State | LED Ring | Meaning |
 | :--- | :--- | :--- |
 | `idle` | Off | Standing by for Action button or local wake word |
-| `connecting` | Spinning blue | Opening WebSocket / backend voice session |
-| `listening` | Solid cyan | Active session — streaming microphone audio |
+| `connecting` | Spinning blue | Waiting on the bridge: a local-command turn being handed to the backend |
+| `listening` | Solid cyan | Streaming microphone audio, from the wake on; speech is buffered while the backend admits the call |
 | `speaking` | Pulsing blue | Assistant audio playing back on the Echo Dot speaker |
 | `muted` | Solid red | Hardware mute button engaged (`/run/biscuit-audio/muted`); uplink audio is hard-gated |
 | `error` | Brief amber flash | Connection drop, auth expiry, or backend error (then returns to `idle`) |

@@ -20,7 +20,10 @@ from the Show's own log timestamps (uptime, 10 ms resolution). The framebuffer i
 as the Show logs Speaking.
 
 Metrics (milliseconds, null when not observable in the mode that ran):
-  trigger_to_listening_ms       wake trigger -> bridge reports listening
+  trigger_to_listening_ms       wake trigger -> bridge reports listening. The bridge now says
+                                listening at the trigger and buffers speech while Meta admits
+                                the call, so this is the visible reaction, not admission; read
+                                admission_ms from the bridge log line "call is live".
   speech_end_to_first_audio_ms  end of the question -> first audible reply
   trigger_to_first_audio_ms     wake trigger -> first audible reply
   first_reply_ms                (synthetic, legacy) start of upload -> first audible reply
