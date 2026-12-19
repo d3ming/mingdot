@@ -221,12 +221,24 @@ async fn launch_with_deadline(
 }
 
 async fn launch_with_feed(
-    mut config: AppConfig,
+    config: AppConfig,
     services: Arc<MockServices>,
     legacy_events: bool,
     read_deadline: Duration,
     feed: Option<markets::Feed>,
 ) -> (Arc<MockMuse>, SocketAddr, oneshot::Sender<()>) {
+    let (mut bridge, muse) = mock_bridge(config, services, legacy_events);
+    bridge.markets = feed;
+    bridge.read_deadline = read_deadline;
+    let (address, stop) = serve(bridge).await;
+    (muse, address, stop)
+}
+
+fn mock_bridge(
+    mut config: AppConfig,
+    services: Arc<MockServices>,
+    legacy_events: bool,
+) -> (BridgeServer, Arc<MockMuse>) {
     config.bridge.backend = BackendKind::MuseGadgetCall;
     config.backends.muse_gadget_call.thread_id = "mock-side-thread".into();
     let muse = Arc::new(MockMuse {
@@ -235,8 +247,10 @@ async fn launch_with_feed(
     });
     let mut bridge = BridgeServer::new(config, "local-test".into(), muse.clone());
     bridge.gaoming_override = Some(services);
-    bridge.markets = feed;
-    bridge.read_deadline = read_deadline;
+    (bridge, muse)
+}
+
+async fn serve(bridge: BridgeServer) -> (SocketAddr, oneshot::Sender<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel();
@@ -248,7 +262,7 @@ async fn launch_with_feed(
             .await
             .unwrap();
     });
-    (muse, address, stop)
+    (address, stop)
 }
 
 async fn client(address: SocketAddr) -> Socket {
@@ -1360,6 +1374,69 @@ async fn a_silent_satellite_releases_its_call_at_the_read_deadline() {
     assert_eq!(muse.stops.load(Ordering::Relaxed), 1);
     drop(gone);
     shutdown.send(()).unwrap();
+}
+
+/// Before a bearer is proven, a connection may hold the bridge only briefly.
+/// It used to keep its socket and task until the peer hung up.
+#[tokio::test]
+async fn a_silent_connection_is_dropped_at_the_handshake_deadline() {
+    let deadline = Duration::from_millis(300);
+    let (mut bridge, _muse) = mock_bridge(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    );
+    bridge.handshake_deadline = deadline;
+    let (address, shutdown) = serve(bridge).await;
+    let mut silent = TcpStream::connect(address).await.unwrap();
+    let since = Instant::now();
+    assert!(dropped_within(&mut silent, Duration::from_secs(5)).await);
+    assert!(since.elapsed() >= deadline / 2);
+    let mut satellite = client(address).await;
+    ping(&mut satellite, 1.0).await;
+    shutdown.send(()).unwrap();
+}
+
+/// A flood of idle sockets evicts only its own oldest members: an
+/// authenticated session keeps working and a new satellite still gets in.
+#[tokio::test]
+async fn idle_socket_flood_spares_sessions_and_new_satellites() {
+    let (muse, address, shutdown) = launch_config(
+        AppConfig::default(),
+        Arc::new(MockServices::new(None)),
+        true,
+    )
+    .await;
+    let mut established = client(address).await;
+    let mut flood = Vec::new();
+    for _ in 0..2 * MAX_PENDING_HANDSHAKES {
+        flood.push(TcpStream::connect(address).await.unwrap());
+    }
+    let (evicted, held) = flood.split_at_mut(MAX_PENDING_HANDSHAKES);
+    for socket in evicted {
+        assert!(dropped_within(socket, Duration::from_secs(5)).await);
+    }
+    for socket in held.iter_mut() {
+        assert!(!dropped_within(socket, Duration::from_millis(20)).await);
+    }
+    let mut newcomer = connect_satellite(address, "mock-dot-2", false, true).await;
+    ping(&mut newcomer, 2.0).await;
+    ping(&mut established, 3.0).await;
+    trigger(&mut established, TriggerAction::Start).await;
+    state(&mut established, SessionState::Listening).await;
+    assert_eq!(muse.starts.load(Ordering::Relaxed), 1);
+    shutdown.send(()).unwrap();
+}
+
+/// Whether the bridge closes `socket` (end of stream or reset) within `wait`.
+async fn dropped_within(socket: &mut TcpStream, wait: Duration) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut byte = [0u8; 1];
+    match tokio::time::timeout(wait, socket.read(&mut byte)).await {
+        Ok(Ok(0) | Err(_)) => true,
+        Ok(Ok(_)) => panic!("the bridge sent bytes to a client that never asked"),
+        Err(_) => false,
+    }
 }
 
 /// Review of baded6c: two Dots deployed from one config share the default

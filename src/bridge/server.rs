@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,10 +11,10 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, mpsc};
-use tokio::task::JoinSet;
-use tokio_tungstenite::accept_hdr_async;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
 use tracing::{debug, info, warn};
 
 use crate::audio::resample_pcm16_linear;
@@ -45,6 +45,13 @@ const BACKEND_EVENT_CAPACITY: usize = 256;
 /// The Echo Show pings every 12 s and the Dot every 20 s; the bridge also
 /// sends a WebSocket ping every third of this, which any reading client answers.
 const CLIENT_READ_DEADLINE: Duration = Duration::from_secs(30);
+/// A connection must finish its WebSocket upgrade and bearer check this fast.
+/// A satellite on the LAN takes milliseconds; a silent or trickling socket is dropped.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+/// Connections still in their upgrade at once. A new one past this evicts the
+/// oldest, so a flood of idle sockets cannot lock a real satellite out for a
+/// whole deadline. Authenticated sessions never count against it.
+const MAX_PENDING_HANDSHAKES: usize = 16;
 
 /// Constant-time check of `Authorization: Bearer <token>`. Never logs token bytes.
 pub fn verify_bearer_header(header_value: Option<&str>, expected_token: &str) -> bool {
@@ -186,6 +193,7 @@ pub struct BridgeServer {
     token: String,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
     read_deadline: Duration,
+    handshake_deadline: Duration,
     #[cfg(test)]
     gaoming_override: Option<Arc<dyn Services>>,
 }
@@ -202,6 +210,7 @@ impl BridgeServer {
             token,
             backends,
             read_deadline: CLIENT_READ_DEADLINE,
+            handshake_deadline: HANDSHAKE_DEADLINE,
             #[cfg(test)]
             gaoming_override: None,
         }
@@ -220,6 +229,7 @@ impl BridgeServer {
             token,
             backends,
             read_deadline: CLIENT_READ_DEADLINE,
+            handshake_deadline: HANDSHAKE_DEADLINE,
             #[cfg(test)]
             gaoming_override: None,
         }
@@ -346,6 +356,10 @@ impl BridgeServer {
         });
 
         let expected_token = Arc::new(self.token);
+        // Unauthenticated upgrades, oldest first. Each is bounded in time by the
+        // handshake deadline and in number by MAX_PENDING_HANDSHAKES.
+        let mut handshakes = JoinSet::new();
+        let mut handshake_order: VecDeque<AbortHandle> = VecDeque::new();
         let mut connections = JoinSet::new();
         tokio::pin!(shutdown);
 
@@ -355,13 +369,33 @@ impl BridgeServer {
                     break;
                 }
                 _ = connections.join_next(), if !connections.is_empty() => {}
+                Some(joined) = handshakes.join_next_with_id(), if !handshakes.is_empty() => {
+                    let (id, admitted) = match joined {
+                        Ok((id, admitted)) => (id, admitted),
+                        Err(err) => (err.id(), None),
+                    };
+                    handshake_order.retain(|handle| handle.id() != id);
+                    if let Some(admitted) = admitted {
+                        connections.spawn(handle_connection(admitted, Arc::clone(&shared)));
+                    }
+                }
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, peer_addr)) => {
-                            let conn_shared = Arc::clone(&shared);
-                            let token = Arc::clone(&expected_token);
-                            let enrollments = self.enrolled_devices.clone();
-                            connections.spawn(handle_connection(stream, peer_addr, token, enrollments, conn_shared));
+                            if handshake_order.len() >= MAX_PENDING_HANDSHAKES
+                                && let Some(oldest) = handshake_order.pop_front()
+                            {
+                                debug!(%peer_addr, "Pending WebSocket handshakes at capacity; dropping the oldest");
+                                oldest.abort();
+                            }
+                            let handle = handshakes.spawn(admit(
+                                stream,
+                                peer_addr,
+                                Arc::clone(&expected_token),
+                                self.enrolled_devices.clone(),
+                                self.handshake_deadline,
+                            ));
+                            handshake_order.push_back(handle);
                         }
                         Err(err) => {
                             warn!(%err, "TCP accept error");
@@ -374,6 +408,7 @@ impl BridgeServer {
         // Do not abort a watchdog stop mid-transition.
         shared.shutdown_calls().await;
         watchdog_task.abort();
+        handshakes.shutdown().await;
         connections.shutdown().await;
         for backend in self.backends.values() {
             backend.shutdown().await;
@@ -383,15 +418,24 @@ impl BridgeServer {
     }
 }
 
-async fn handle_connection(
+/// A connection that finished its WebSocket upgrade with a valid bearer, and
+/// the enrolled device profile its token proves, if any.
+struct Admitted {
+    ws_stream: WebSocketStream<TcpStream>,
+    peer_addr: SocketAddr,
+    enrollment: Option<EnrolledDevice>,
+}
+
+/// Upgrade one TCP connection and check its bearer within `deadline`.
+async fn admit(
     stream: TcpStream,
     peer_addr: SocketAddr,
     expected_token: Arc<String>,
     enrollments: Arc<Vec<EnrolledDevice>>,
-    shared: Arc<SharedState>,
-) {
+    deadline: Duration,
+) -> Option<Admitted> {
     let mut enrollment = None;
-    let ws_stream = match accept_hdr_async(stream, |req: &Request, resp: Response| {
+    let upgrade = accept_hdr_async(stream, |req: &Request, resp: Response| {
         let auth = req
             .headers()
             .get(http::header::AUTHORIZATION)
@@ -409,16 +453,30 @@ async fn handle_connection(
             return Err(err_resp);
         }
         Ok(resp)
-    })
-    .await
-    {
-        Ok(ws) => ws,
-        Err(err) => {
+    });
+    match tokio::time::timeout(deadline, upgrade).await {
+        Ok(Ok(ws_stream)) => Some(Admitted {
+            ws_stream,
+            peer_addr,
+            enrollment,
+        }),
+        Ok(Err(err)) => {
             debug!(%peer_addr, %err, "WebSocket handshake failed");
-            return;
+            None
         }
-    };
+        Err(_) => {
+            debug!(%peer_addr, deadline_s = deadline.as_secs_f32(), "WebSocket handshake deadline expired");
+            None
+        }
+    }
+}
 
+async fn handle_connection(admitted: Admitted, shared: Arc<SharedState>) {
+    let Admitted {
+        ws_stream,
+        peer_addr,
+        enrollment,
+    } = admitted;
     let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
     info!(%peer_addr, client_id, "Authenticated satellite WebSocket connected");
 
