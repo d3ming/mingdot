@@ -504,19 +504,19 @@ async fn upload_binary_via_ssh(
         }
         BinarySource::ReleaseTarball { url, checksums_url } => {
             let tarball = download_bytes(url).await?;
-            // Fetch SHA256SUMS.txt and verify via local `sha256sum` if available.
-            if let Ok(sums_bytes) = download_bytes(checksums_url).await {
-                let sums = String::from_utf8_lossy(&sums_bytes);
-                let asset_name = url.rsplit('/').next().unwrap_or("");
-                if let Some(expected_hash) = sums.lines().find_map(|line| {
-                    let mut parts = line.split_whitespace();
-                    let hash = parts.next()?;
-                    let name = parts.next()?.trim_start_matches('*');
-                    (name == asset_name).then_some(hash.to_string())
-                }) {
-                    verify_sha256_local(&tarball, &expected_hash, asset_name).await?;
-                }
-            }
+            // Verification is mandatory and fail-closed: if the checksum file
+            // cannot be downloaded, has no entry for this asset, or the digest
+            // does not match, abort before anything is sent to the device.
+            let sums_bytes = download_bytes(checksums_url).await.with_context(|| {
+                format!(
+                    "failed to download checksums from {checksums_url}; \
+                     refusing to install unverified release archive"
+                )
+            })?;
+            let sums = String::from_utf8_lossy(&sums_bytes);
+            let asset_name = asset_name_from_url(url)?;
+            let expected_hash = parse_expected_sha256(&sums, asset_name)?;
+            verify_sha256(&tarball, &expected_hash, asset_name)?;
             let script = format!(
                 "mkdir -p {parent_q} && tar -xzOf - dotdot > {tmp_q} && chmod {mode} {tmp_q} && mv -f {tmp_q} {dst_q}"
             );
@@ -526,29 +526,50 @@ async fn upload_binary_via_ssh(
     Ok(())
 }
 
-async fn verify_sha256_local(bytes: &[u8], expected: &str, label: &str) -> Result<()> {
-    let Ok(mut child) = Command::new("sha256sum")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        warn!("sha256sum not found locally; skipping archive digest check");
-        return Ok(());
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(bytes).await?;
-        stdin.shutdown().await?;
+fn asset_name_from_url(url: &str) -> Result<&str> {
+    let name = url.rsplit('/').next().unwrap_or("");
+    if name.is_empty() {
+        bail!("release archive URL `{url}` has no asset name; cannot verify checksum");
     }
-    let out = child.wait_with_output().await?;
-    if !out.status.success() {
-        bail!("sha256sum failed while verifying {label}");
+    Ok(name)
+}
+
+/// Extract the expected SHA-256 (lowercase hex) for `asset_name` from a
+/// `SHA256SUMS.txt`-format listing. Fails closed when the entry is absent or
+/// malformed.
+fn parse_expected_sha256(sums_text: &str, asset_name: &str) -> Result<String> {
+    for line in sums_text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if name.trim_start_matches('*') != asset_name {
+            continue;
+        }
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("malformed SHA-256 entry for {asset_name} in checksum file");
+        }
+        return Ok(hash.to_ascii_lowercase());
     }
-    let actual = String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string();
+    bail!(
+        "no SHA-256 entry for {asset_name} in checksum file; \
+         refusing to install unverified release archive"
+    );
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Verify `bytes` against an expected lowercase-hex SHA-256. Hashing is done
+/// in-process so verification never depends on external tools being present.
+fn verify_sha256(bytes: &[u8], expected: &str, label: &str) -> Result<()> {
+    let expected = expected.to_ascii_lowercase();
+    let actual = sha256_hex(bytes);
     if actual != expected {
         bail!("SHA-256 mismatch for {label}: expected {expected}, got {actual}");
     }
@@ -696,6 +717,77 @@ mod tests {
                 if script.starts_with(". /etc/conf.d/dotdot-satellite && ")
                     && script.contains("satellite check --strict")
         )));
+    }
+
+    // SHA-256 of the synthetic bytes b"abc" (well-known test vector).
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn release_checksum_valid_match_verifies() {
+        verify_sha256(b"abc", ABC_SHA256, "synthetic.tar.gz").unwrap();
+    }
+
+    #[test]
+    fn release_checksum_mismatch_fails_closed() {
+        let err = verify_sha256(b"abc", &"0".repeat(64), "synthetic.tar.gz").unwrap_err();
+        assert!(format!("{err}").contains("mismatch"), "{err}");
+    }
+
+    #[test]
+    fn missing_checksum_entry_fails_closed() {
+        let sums = format!("{ABC_SHA256}  other-asset.tar.gz\n");
+        let err = parse_expected_sha256(&sums, "synthetic.tar.gz").unwrap_err();
+        assert!(format!("{err}").contains("no SHA-256 entry"), "{err}");
+    }
+
+    #[test]
+    fn empty_checksum_file_fails_closed() {
+        assert!(parse_expected_sha256("", "synthetic.tar.gz").is_err());
+        assert!(parse_expected_sha256("\n\n", "synthetic.tar.gz").is_err());
+    }
+
+    #[test]
+    fn malformed_checksum_entry_fails_closed() {
+        let err = parse_expected_sha256("not-a-hash  synthetic.tar.gz\n", "synthetic.tar.gz")
+            .unwrap_err();
+        assert!(format!("{err}").contains("malformed"), "{err}");
+    }
+
+    #[test]
+    fn checksum_entry_binary_marker_and_uppercase_hash_verify() {
+        let sums = format!("{} *synthetic.tar.gz\n", ABC_SHA256.to_uppercase());
+        let expected = parse_expected_sha256(&sums, "synthetic.tar.gz").unwrap();
+        verify_sha256(b"abc", &expected, "synthetic.tar.gz").unwrap();
+    }
+
+    #[test]
+    fn checksum_selection_picks_named_asset_among_others() {
+        let sums = format!(
+            "{}  dotdot-linux-x86_64.tar.gz\n{}  dotdot-linux-aarch64-musl.tar.gz\n",
+            "0".repeat(64),
+            ABC_SHA256
+        );
+        let expected = parse_expected_sha256(&sums, "dotdot-linux-aarch64-musl.tar.gz").unwrap();
+        assert_eq!(expected, ABC_SHA256);
+    }
+
+    #[test]
+    fn asset_name_from_url_rejects_trailing_slash() {
+        assert!(asset_name_from_url("https://example.invalid/releases/").is_err());
+        assert_eq!(
+            asset_name_from_url("https://example.invalid/a/b.tar.gz").unwrap(),
+            "b.tar.gz"
+        );
+    }
+
+    #[test]
+    fn configured_local_binary_path_stays_local_file() {
+        let mut cfg = AppConfig::default();
+        cfg.deploy.satellite_binary_path = "/tmp/synthetic-dotdot".to_string();
+        assert!(matches!(
+            resolve_satellite_binary_source(&cfg),
+            BinarySource::LocalFile(ref p) if p == &PathBuf::from("/tmp/synthetic-dotdot")
+        ));
     }
 
     #[test]
