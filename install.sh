@@ -89,7 +89,7 @@ if command -v sha256sum >/dev/null 2>&1; then
     fi
     log "Checksum verified."
 else
-    log "Warning: sha256sum not found; skipping SHA-256 verification."
+    err "sha256sum not found; refusing to install unverified archive (install coreutils or use 'cargo install dotdot-bridge')"
 fi
 
 tar -xzf "${ARCHIVE_PATH}" -C "${TMPDIR}"
